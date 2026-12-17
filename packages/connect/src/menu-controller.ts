@@ -90,6 +90,7 @@ export class MenuController {
       {
         title: this.host.menuTitle(menuId),
         options,
+        ownerScoped: true,
         columnsPerRow,
         // Data-heavy menus collapse to a dropdown; every other menu stays a
         // button grid so a full submenu never reads as a single closed/empty select.
@@ -98,6 +99,9 @@ export class MenuController {
         ...(dropInitial !== undefined && options.some((o) => o.id === dropInitial) ? { initialOption: dropInitial } : {}),
       },
       cardId,
+      undefined,
+      undefined,
+      { id: `menu:${menuId}:${cardId ?? "new"}`, senderKey: msg.senderKey },
     );
     if (choice === undefined) return;
     if (choice === "menu:exit") {

@@ -303,7 +303,11 @@ function makeTempHome(connectDir, { telegramPort, llmPort, stateDir }) {
 function resolveDsh() {
   const explicit = process.env.DSH_CLI;
   if (explicit !== undefined) return existsSync(explicit) ? [process.execPath, [explicit]] : undefined;
-
+  if (process.env.DSH_NODE_EXECUTABLE) {
+    // Desktop ships another launcher and runtime than the global npm CLI.
+    // The native Electron executable runs the packaged CLI with its asar loader.
+    return [process.env.DSH_NODE_EXECUTABLE, [join(dirname(process.env.DSH_NODE_EXECUTABLE), "resources", "app.asar", "dsh", "node_modules", "@deepseek-ai", "dsh", "lib", "bin.js")], { ELECTRON_RUN_AS_NODE: "1" }];
+  }
   const found = spawnSync(process.platform === "win32" ? "where" : "which", ["dsh"], { encoding: "utf8" });
   if (found.status !== 0) return undefined;
   const candidates = String(found.stdout).split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
@@ -336,11 +340,11 @@ async function liveLeg() {
   const home = makeTempHome(pkgRoot, { telegramPort, llmPort, stateDir });
   let host;
   try {
-    const [command, prefixArgs] = dsh;
+    const [command, prefixArgs, extraEnv] = dsh;
     // 3210+ sits outside the range the user's own hosts occupy (3080/3090/3091).
     const port = 3210 + (process.pid % 200);
-    host = spawn(command, [...prefixArgs, "web", "--port", String(port), "--no-open"], {
-      env: { ...process.env, DSH_HOME: home, E2E_MOCK_API_KEY: "e2e-mock-key" },
+    host = spawn(command, [...prefixArgs, "--profile", "web", "--port", String(port), "--no-open"], {
+      env: { ...process.env, ...extraEnv, DSH_HOME: home, E2E_MOCK_API_KEY: "e2e-mock-key" },
       stdio: ["ignore", "pipe", "pipe"],
     });
     let log = "";

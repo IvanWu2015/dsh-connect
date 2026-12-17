@@ -329,6 +329,7 @@ export interface Messages {
   broadcastUnsupported: string;
   sendUsage: string;
   sendNotFound(path: string): string;
+  sendOutside(path: string): string;
   sendIsDir(path: string): string;
   sendTooLarge(path: string): string;
   sendUnsupported: string;
@@ -673,6 +674,7 @@ const zh: Messages = {
   broadcastUnsupported: "广播服务不可用",
   sendUsage: "用法：/send <路径>，发送工作区内的文件（图片/文件/音视频）",
   sendNotFound: (path) => `文件不存在：${path}`,
+  sendOutside: (path) => `只允许发送当前工作区内的文件：${path}`,
   sendIsDir: (path) => `${path} 是目录，请指定文件`,
   sendTooLarge: (path) => `文件过大（> 20MB）：${path}`,
   sendUnsupported: "当前通道不支持发送文件，已改为发送文件路径",
@@ -1016,6 +1018,7 @@ const en: Messages = {
   broadcastUnsupported: "Broadcast service unavailable",
   sendUsage: "Usage: /send <path> — send a file from the workspace (image/file/audio/video)",
   sendNotFound: (path) => `File not found: ${path}`,
+  sendOutside: (path) => `Only files inside the allowed workspace may be sent: ${path}`,
   sendIsDir: (path) => `${path} is a directory; pick a file`,
   sendTooLarge: (path) => `File too large (> 20MB): ${path}`,
   sendUnsupported: "This channel cannot send files; sending the file path instead",

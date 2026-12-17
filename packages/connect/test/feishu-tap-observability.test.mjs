@@ -102,6 +102,8 @@ test("a tap on a card whose prompt is gone always gets an answer", async (t) => 
   const { logger } = recordingLogger();
   const { adapter, fake } = await startedAdapter(logger);
   t.after(() => adapter.stop());
+  // This chat has been served by the adapter; the card itself is unknown.
+  adapter["cardChats"].add("oc_chat");
   fake.handlers.cardAction({
     messageId: "om_never_issued",
     chatId: "oc_chat",
@@ -119,6 +121,7 @@ test("a tap on a card whose button carries no choice is not swallowed silently",
   const { info, warn, logger } = recordingLogger();
   const { adapter, fake } = await startedAdapter(logger);
   t.after(() => adapter.stop());
+  adapter["cardChats"].add("oc_chat");
   fake.handlers.cardAction({
     messageId: "om_odd",
     chatId: "oc_chat",
@@ -139,6 +142,7 @@ test("the redraw-window absorber never swallows a tap for longer than its window
   const { logger } = recordingLogger();
   const { adapter, fake } = await startedAdapter(logger);
   t.after(() => adapter.stop());
+  adapter["cardChats"].add("oc_chat");
   const absorb = adapter["absorbChoice"].bind(adapter);
   absorb("om_expired");
   assert.equal(adapter["absorbingChoices"].has("om_expired"), true);
@@ -162,6 +166,7 @@ test("the notice for a dead card is one language, not mixed", async (t) => {
   const { logger } = recordingLogger();
   const { adapter, fake } = await startedAdapter(logger);
   t.after(() => adapter.stop());
+  adapter["cardChats"].add("oc_chat");
   fake.handlers.cardAction({
     messageId: "om_dead",
     chatId: "oc_chat",

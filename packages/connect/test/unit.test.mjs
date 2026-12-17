@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { parseCommand, BindingStore, createAsyncQueue, summarizeTurn, isResumableFailure, messages, helpText, applyStreamChunk, applyToolCall, showsLiveStatus, toolCallSummary, resolveConnectConfig, questionTextOf, decodeTextAnswer, classifyError, InboundDedup, retry, withOutboundRetry, isLockTimedOut, acquireLock, releaseLockState, lockCanWrite, DEFAULT_LOCK_TIMEOUT_MS, ReminderStore, parseRemindTime, formatRemindAt } from "../lib/index.js";
 import { menuTitle, rootMenuSections, reasonLabel, goalPhaseLabel, listWorkspaces, menuRender } from "../lib/index.js";
 import { MenuController } from "../lib/index.js";
+import { TelegramClient } from "../lib/channels/telegram/client.js";
 
 test("parseCommand passes through plain messages", () => {
   assert.deepEqual(parseCommand("帮我跑测试"), { kind: "message", text: "帮我跑测试" });
@@ -89,6 +90,12 @@ test("BindingStore reports a failed write once, and says when it recovers", () =
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("confirming an earlier Telegram update never consumes a later update before it was handled", () => {
+  const client=new TelegramClient({botToken:'x'});client.resumeOffset(10);client.confirmOffset(10);
+  assert.equal(client.getOffset(),11);client.confirmOffset(10);assert.equal(client.getOffset(),11,'a repeated 10 acknowledgement must not skip 11');
+  client.confirmOffset(11);assert.equal(client.getOffset(),12);client.confirmOffset(10);assert.equal(client.getOffset(),12);
 });
 
 test("createAsyncQueue delivers items in order then ends", async () => {
@@ -664,6 +671,37 @@ test("InboundDedup drops re-delivered ids within the window", () => {
   assert.equal(dedup.isDuplicate("feishu", "oc_1", "", now + 5), false, "empty id is never deduped");
 });
 
+test("InboundDedup evicts one id, not the whole live window, and does not refresh expiry on replays", () => {
+  const dedup = new InboundDedup(10_000, 3);
+  for (const id of ["om_1", "om_2", "om_3"]) assert.equal(dedup.isDuplicate("feishu", "oc_1", id, 0), false);
+  assert.equal(dedup.isDuplicate("feishu", "oc_1", "om_1", 1000), true);
+  assert.equal(dedup.isDuplicate("feishu", "oc_1", "om_4", 1001), false);
+  for (const id of ["om_2", "om_3", "om_4"]) assert.equal(dedup.isDuplicate("feishu", "oc_1", id, 1002), true, id);
+  assert.equal(dedup.isDuplicate("feishu", "oc_1", "om_1", 1002), false, "only the oldest entry is evicted");
+  assert.equal(dedup.isDuplicate("feishu", "oc_1", "om_1", 20_000), false, "explicit expiry boundary");
+  assert.equal(dedup.isDuplicate("feishu", "oc_1", "om_2", 10_001), false);
+  assert.equal(dedup.isDuplicate("feishu", "oc_1", "om_1", 10_002), true, "replays do not refresh the original expiry");
+});
+
+test("atomic binding and reminder state preserves last good generation on interrupted writes", () => {
+  const dir = mkdtempSync(join(tmpdir(), "dsh-connect-state-"));
+  try {
+    const binding = new BindingStore(dir);
+    binding.put({ channel: "feishu", chatKey: "oc_1", chatType: "p2p", sessionId: "s1", ownerKey: "u1", createdAt: 1, lastActiveAt: 2 });
+    binding.put({ channel: "feishu", chatKey: "oc_1", chatType: "p2p", sessionId: "s2", ownerKey: "u1", createdAt: 1, lastActiveAt: 3 });
+    const restored = new BindingStore(dir);
+    assert.equal(restored.get("feishu", "oc_1")?.sessionId, "s2");
+    writeFileSync(join(dir, "bindings.json"), "{broken", "utf8");
+    assert.equal(new BindingStore(dir).get("feishu", "oc_1")?.sessionId, "s1", "unreadable new primary recovers only the prior generation");
+    const r1 = new ReminderStore(dir);
+    assert.equal(r1.add({ channel: "feishu", chatKey: "oc_1", chatType: "p2p", text: "first", dueAt: 200, ownerKey: "u1" }).persisted, true);
+    assert.equal(r1.add({ channel: "feishu", chatKey: "oc_1", chatType: "p2p", text: "second", dueAt: 300, ownerKey: "u1" }).persisted, true);
+    assert.equal(new ReminderStore(dir).listFor("feishu", "oc_1").length, 2);
+    writeFileSync(join(dir, "reminders.json"), "{broken", "utf8");
+    assert.equal(new ReminderStore(dir).listFor("feishu", "oc_1").length, 1, "reminder retains its last valid generation");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("InboundDedup forgets ids after the window", () => {
   const dedup = new InboundDedup(10_000);
   const now = 1_000_000;
@@ -770,8 +808,8 @@ test("withOutboundRetry forwards every optional member instead of dropping it", 
   assert.equal(wrapped.updateCard === undefined, false, "updateCard was dropped by the wrapper");
 
   // Not just present — wired to the real adapter, arguments intact.
-  await wrapped.sendFile({ chatKey: "c", chatType: "p2p" }, "C:/tmp/a.txt", { filename: "a.txt" });
-  assert.deepEqual(calls, [["c", "C:/tmp/a.txt", { filename: "a.txt" }]]);
+  await wrapped.sendFile({ chatKey: "c", chatType: "p2p" }, Buffer.from("a"), { filename: "a.txt" });
+  assert.deepEqual(calls, [["c", Buffer.from("a"), { filename: "a.txt" }]]);
   assert.deepEqual(wrapped.connectionStatus(), { state: "connected", reconnectAttempts: 2 });
   // Present is not enough: they must be wired to the real adapter, arguments intact.
   assert.deepEqual(await wrapped.sendCardWithId({ chatKey: "c", chatType: "p2p" }, { markdown: "plan" }), { messageId: "live-1" });
@@ -819,8 +857,8 @@ test("withOutboundRetry: optional members survive the wrap, and only when presen
   const wrapped = withOutboundRetry(raw, { attempts: 1, baseDelayMs: 1 });
 
   assert.equal(typeof wrapped.sendFile, "function", "sendFile is forwarded");
-  await wrapped.sendFile({ chatKey: "c", chatType: "p2p" }, "/tmp/a.txt", { filename: "a.txt" });
-  assert.deepEqual(sent, [["c", "/tmp/a.txt", { filename: "a.txt" }]], "sendFile args are passed through");
+  await wrapped.sendFile({ chatKey: "c", chatType: "p2p" }, Buffer.from("a"), { filename: "a.txt" });
+  assert.deepEqual(sent, [["c", Buffer.from("a"), { filename: "a.txt" }]], "sendFile args are passed through");
 
   assert.equal(typeof wrapped.connectionStatus, "function", "connectionStatus is forwarded");
   assert.deepEqual(wrapped.connectionStatus(), { state: "connected", attempts: 0 });

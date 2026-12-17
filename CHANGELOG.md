@@ -2,6 +2,71 @@
 
 All notable changes to this project are documented following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.0.24] - 2026-12-17
+
+**The chat bridge is usable again on the DSH 0.3 line.** This release restores missing
+adapter behavior and hardens the paths exercised while recovering it — especially stale
+buttons, interrupted deliveries, and filesystem races.
+
+### Restored and updated
+
+- **Adapter and runner behavior missing after an incomplete source recovery** was rebuilt
+  from retained work and repository history: streamed Feishu replies and attachments,
+  interactive choices and approvals, DingTalk and Telegram routing, session bindings,
+  reminders, and the settings bridge. The compatibility declarations and SDK usage now
+  target DSH `^0.3.0-rc.2` and Cordis `^4.2.0`; the running desktop host tested was DSH
+  `0.3.0-rc.3`.
+- **Telegram's `stateDir` is no longer dropped when the settings pane saves the configuration.**
+
+### Fixed
+
+- **Feishu callbacks now stay with the right chat, prompt and user.** Foreign or operator-less
+  taps cannot resolve an owned approval; a late tap from an older menu cannot retire or
+  answer the current one. Answering or cancelling the active prompt now uses one settlement
+  path, so aborting a pending card releases its caller instead of waiting for expiry.
+- **Feishu webhook events are authenticated before a challenge or dispatch.** Forged
+  plaintext and encrypted challenges are refused, signed events still reach the SDK's
+  verification and deduplication path, and oversized bodies never reach the dispatcher.
+  Events without native message IDs now get one stable delivery/resource identity, so
+  attachment downloads cannot overwrite an already delivered file.
+- **Telegram interactive buttons are bounded, card-scoped and generation-scoped.** Options
+  with long IDs stay within Telegram's 64-byte callback limit without becoming shared
+  tokens. A stale callback cannot settle a replacement card, two cards cannot select each
+  other's buttons, and a failed send or superseded edit cannot re-register an old prompt.
+  Restart-safe polling now persists its cursor and stops rather than skipping updates if
+  that state becomes damaged; stopping an adapter also cancels pending retries promptly.
+- **An interrupted Telegram edit is reconciled instead of trusted.** If an edit
+  acknowledgement is lost, the last acknowledged page is restored before newer content is
+  attempted. Later retries still deliver the completed text.
+- **Reminders keep their intended recipient and delivery state.** The group owner is
+  retained across failed attempts and restarts; a durable reservation is required before
+  sending and survives an uncertain failure, preventing duplicate reminders. A failed
+  scheduler read/tick releases its in-flight guard and reports the error without an
+  unhandled rejection, and the next tick can deliver again after an explicitly confirmed
+  release.
+- **Runner and settings races no longer overwrite newer state.** Session changes, clear/new/
+  switch races, attachment staging collisions, auto-compaction after a session switch and
+  cancellation during compaction are covered by regressions.
+
+### Testing
+
+- The test entry point now discovers every `*.test.mjs` suite instead of maintaining a
+  hand-copied subset. `node scripts/verify.mjs` rebuilt the package, then passed **820
+  tests across 105 files: 819 passed, 1 skipped** (symlink creation is unavailable to this
+  Windows account), **0 failed**; `SMOKE OK` and `E2E OK` passed, including the live-host
+  leg against a temporary profile and local mock services.
+- On 2026-12-17 the rebuilt desktop-host plugin was restarted and a real Feishu message
+  received a normal reply, as reported by the operator. Telegram, DingTalk and Feishu
+  network traffic in the automated live-host leg used only local fake services; no real
+  Telegram or DingTalk account was verified for this release.
+
+### Recovery scope
+
+- This is a validated reconstruction, not a byte-for-byte recovery of every pre-release
+  change that existed only in the lost working copy. The restored code builds and passes
+  the expanded suite, but features outside the covered paths may still differ from that
+  lost version.
+
 ## [1.0.23] - 2026-11-24
 
 **The desktop host no longer dies on a Feishu network blip, and a card tap never vanishes without a trace.**

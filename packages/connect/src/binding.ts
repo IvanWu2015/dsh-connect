@@ -5,8 +5,9 @@
  * can list and resume the right agents.
  * @module dsh-connect/binding
  */
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { resolve } from "node:path";
+import { backupFor, readState, replaceFile } from "./state-write.js";
+import { readFileSync } from "node:fs";
 
 import { resolveStateDir } from "./state-dir.js";
 
@@ -94,10 +95,13 @@ export type BindingChangeCallback = (binding: ChatBinding, changeType: "add" | "
 export class BindingStore {
   private readonly map = new Map<string, ChatBinding>();
   private readonly file: string;
+  private initialState: readonly Record<string, unknown>[] = [];
   private readonly changeListeners = new Set<BindingChangeCallback>();
   private readonly logger?: { warn?: (...args: unknown[]) => void };
   /** Whether the last write attempt failed — see {@link save}. */
   private writeFailed = false;
+  /** Unreadable state is never reset by writing an empty array. */
+  private writeReady = true;
 
   constructor(stateDir?: string, logger?: { warn?: (...args: unknown[]) => void }) {
     this.file = resolve(resolveStateDir({ stateDir }), "bindings.json");
@@ -183,13 +187,20 @@ export class BindingStore {
   }
 
   private load(): void {
-    try {
-      const raw = readFileSync(this.file, "utf8");
-      const parsed: unknown = JSON.parse(raw);
-      if (!Array.isArray(parsed)) return;
-      for (const item of parsed) {
-        if (!isRecord(item)) continue;
-        const b = item;
+    const loaded = readState(this.file, input => Array.isArray(input) && input.every(isRecord) ? input : undefined);
+    if (loaded.error !== undefined) {
+      if ((loaded.error as NodeJS.ErrnoException).code !== "ENOENT") {
+        this.writeReady = false;
+        this.logger?.warn?.(`connect: unreadable bindings at ${this.file}; keeping state immutable until recovered: ${String(loaded.error)}`);
+      }
+      return;
+    }
+    if (loaded.recovered) {
+      this.initialState = structuredClone(loaded.value ?? []);
+      this.writeReady = false;
+      this.logger?.warn?.(`connect: bindings primary unreadable, recovered earlier generation; use saveRecoveryCopy to keep it`);
+    }
+    for (const b of loaded.value ?? []) {
         if (typeof b.channel !== "string" || typeof b.chatKey !== "string" || typeof b.sessionId !== "string") continue;
         this.map.set(keyOf(b.channel, b.chatKey), {
           channel: b.channel,
@@ -216,9 +227,6 @@ export class BindingStore {
           ).map((m) => (typeof (m as any).channel === "string" ? { ...m, channel: (m as any).channel } : m)) } : {}),
           sessions: normalizeSessions(b.sessions),
         });
-      }
-    } catch {
-      // Missing or corrupt file: start empty.
     }
   }
 
@@ -239,20 +247,41 @@ export class BindingStore {
    * and bury itself.
    */
   private save(): void {
-    try {
-      mkdirSync(dirname(this.file), { recursive: true });
-      writeFileSync(this.file, JSON.stringify([...this.map.values()], null, 2), "utf8");
+    if (!this.writeReady) return;
+    if (replaceFile(this.file, JSON.stringify([...this.map.values()], null, 2))) {
       if (this.writeFailed) {
         this.writeFailed = false;
         this.logger?.warn?.(`connect: binding store writes to ${this.file} are working again`);
       }
-    } catch (error) {
-      if (!this.writeFailed) {
-        this.writeFailed = true;
-        this.logger?.warn?.(
-          `connect: cannot persist bindings to ${this.file} — existing chats will not be resumed after a restart, and each will start a new session: ${String(error)}`,
-        );
-      }
+    } else if (!this.writeFailed) {
+      this.writeFailed = true;
+      this.logger?.warn?.(`connect: cannot persist bindings to ${this.file}; in-memory bindings were kept`);
     }
+  }
+
+  /** Save only a newly submitted field, against the store's latest record. */
+  update(channel: string, chatKey: string, mutate: (current: ChatBinding | undefined) => ChatBinding | undefined): ChatBinding | undefined {
+    if (!this.writeReady) throw new Error(`Binding store requires recovery before writing: ${this.file}`);
+    const key = `${channel}\u0000${chatKey}`;
+    const before = this.map.get(key);
+    const next = mutate(before);
+    if (next === before) return next;
+    if (next === undefined) this.map.delete(key); else this.map.set(key, next);
+    this.save();
+    return next;
+  }
+
+  /** Recover from an unreadable file without writing to it blindly. */
+  saveRecoveryCopy(now = Date.now()): boolean {
+    if (this.writeReady) return replaceFile(`${this.file}.pending-recovery-${now}`, JSON.stringify([...this.map.values()], null, 2));
+    // Snapshot the source generation, not changes kept only in memory. A
+    // successful write would overwrite that source generation with the live map.
+    let bytes: string | undefined;
+    try { bytes = readFileSync(backupFor(this.file), "utf8"); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
+    }
+    const content = bytes === undefined ? JSON.stringify(this.initialState.length === 0 ? [...this.map.values()] : this.initialState, null, 2) : bytes;
+    return replaceFile(`${this.file}.pending-recovery-${now}`, content);
   }
 }

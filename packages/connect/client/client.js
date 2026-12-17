@@ -209,7 +209,7 @@ var CHANNEL_CONFIG_FIELDS = {
 };
 var CHANNEL_PRESERVED_KEYS = {
   feishu: [],
-  telegram: [],
+  telegram: ["stateDir"],
   // `defaultAt` is `{ mobiles?: string[]; userIds?: string[]; all?: boolean }`.
   dingtalk: ["defaultAt"],
   web: []

@@ -12,6 +12,7 @@
  * @module dsh-connect/channels/dingtalk/stream
  */
 import { decodeFrames, encodeFrame, type StompFrame } from "./stomp.js";
+import { SocketAttempt } from "./lifecycle.js";
 import {
   buildConnectBody,
   INBOUND_DESTINATION,
@@ -68,9 +69,11 @@ export class DingtalkStreamClient {
   private readonly url: string;
   private readonly logger?: DingtalkStreamOptions["logger"];
   private ws?: WebSocketLike;
+  private attempt?: SocketAttempt;
+  private session: object = {};
   private rest = "";
   private heartbeat?: NodeJS.Timeout;
-  private reconnectTimer?: NodeJS.Timeout;
+  private readonly reconnectTimer: { current?: NodeJS.Timeout; clear(): void } = { clear: () => { if (this.reconnectTimer.current !== undefined) { clearTimeout(this.reconnectTimer.current); this.reconnectTimer.current = undefined; } } };
   private backoffMs = RECONNECT_BASE_MS;
   private closedByUs = false;
   private messageHandler?: (raw: DingtalkBotMessage) => void | Promise<void>;
@@ -89,40 +92,71 @@ export class DingtalkStreamClient {
 
   /** Open the socket, perform the STOMP handshake and subscribe. Reconnect-safe. */
   async connect(): Promise<void> {
+    if (this.closedByUs) return;
     const Ctor = lazyWebSocketCtor();
     if (Ctor === undefined) {
       throw new Error("connect-dingtalk: WebSocket is not available on this runtime (Node ≥ 22 or a polyfill required)");
     }
     if (this.closedByUs) return;
 
+    if (this.attempt === undefined) this.attempt = this.createAttempt(Ctor);
+    if (this.closedByUs) return;
+    const previous = this.ws;
     this.logger?.info?.(`connect-dingtalk: connecting to ${this.url}`);
-    const ws = new Ctor(this.url);
-    this.ws = ws;
-
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        cleanup();
-        reject(new Error("connect-dingtalk: WebSocket handshake timed out"));
-      }, 15_000);
-
-      const cleanup = (): void => {
-        clearTimeout(timer);
-        ws.onopen = null;
-        ws.onerror = null;
-      };
-
-      ws.onopen = () => {
-        cleanup();
+    if (previous === undefined && this.attempt.isOpen) return;
+    if (previous !== undefined) {
+      this.stopHeartbeat(); this.ws = undefined; this.rest = ''; this.session = {};
+      this.attempt.close(); // clear old handlers before opening its one replacement
+      this.attempt = undefined;
+      previous.close(1000, 'replace'); if (this.closedByUs) return;
+      this.attempt = this.createAttempt(Ctor);
+    }
+    const pending = this.attempt;
+    this.session = pending;
+    try {
+      await pending.open(socket => {
+        if (this.closedByUs) throw new Error("connect-dingtalk: client closed");
+        if (this.ws !== undefined && this.ws !== socket) throw new Error('connect-dingtalk: another socket opened during replacement');
+        const ws = socket as WebSocketLike;
+        this.session = ws; this.ws = ws; this.rest = '';
         this.onSocketOpen();
-        resolve();
-      };
-      ws.onerror = () => {
-        // onclose fires next; the close handler owns reconnect scheduling.
-      };
-    });
+      });
+    } catch (error) {
+      if (this.session === pending) this.session = {};
+      if (!this.closedByUs) {
+        const failed = error instanceof Error ? error : new Error(String(error));
+        this.logger?.warn?.(`connect-dingtalk: connection attempt failed: ${failed.message}`);
+        this.scheduleReconnect();
+      }
+      throw error;
+    }
+  }
 
-    ws.onmessage = (ev) => this.onSocketMessage(String(ev.data ?? ""));
-    ws.onclose = (ev) => this.onSocketClose(ev.code, ev.reason);
+  private createAttempt(Ctor: new (url: string) => WebSocketLike): SocketAttempt {
+    return new SocketAttempt(() => new Ctor(this.url), {
+      data: (socket, data) => {
+        const ws = socket as WebSocketLike;
+        if (this.session !== ws || this.closedByUs || ws.readyState !== 1) return;
+        try {
+          const { frames, rest } = decodeFrames(this.rest + data);
+          this.rest = rest;
+          for (const frame of frames) {
+            if (this.closedByUs || this.ws !== ws || ws.readyState !== 1) return;
+            if (frame.command === 'CONNECTED') {
+              // The transport acknowledgement defines readiness, not just the
+              // TCP/WebSocket open callback when STOMP CONNECT may have failed.
+              this.backoffMs = RECONNECT_BASE_MS;
+            }
+            this.handleFrame(frame);
+          }
+        } catch (error) {
+          const reason = new Error('DingTalk transport read failed', { cause: error });
+          this.onSocketFailure(ws, reason); throw reason;
+        }
+      },
+      open: () => { /* readiness is established by the CONNECTED frame. */ },
+      lost: (socket, error, wasOpen) => this.onSocketFailure(socket as WebSocketLike, error, wasOpen),
+    });
   }
 
   /** Send a reply to an inbound message (SEND frame to the reply topic). */
@@ -137,10 +171,9 @@ export class DingtalkStreamClient {
   /** Stop the client and cancel any scheduled reconnect. */
   close(): void {
     this.closedByUs = true;
-    if (this.reconnectTimer !== undefined) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = undefined;
-    }
+    this.attempt?.close();
+    this.session = {};
+    this.reconnectTimer.clear();
     this.stopHeartbeat();
     this.ws?.close(1000, "bye");
     this.ws = undefined;
@@ -155,37 +188,36 @@ export class DingtalkStreamClient {
     }, buildConnectBody(this.clientId, this.clientSecret));
   }
 
-  private onSocketMessage(data: string): void {
-    const { frames, rest } = decodeFrames(this.rest + data);
-    this.rest = rest;
-    for (const frame of frames) this.handleFrame(frame);
-  }
-
-  private onSocketClose(code?: number, reason?: string): void {
+  private onSocketFailure(socket: WebSocketLike, error?: unknown, wasOpen = true): void {
+    if (this.ws !== socket || this.closedByUs) return;
     this.stopHeartbeat();
     this.ws = undefined;
-    if (this.closedByUs) return;
-    this.logger?.warn?.(`connect-dingtalk: socket closed (code=${String(code)} reason=${String(reason)}), reconnecting in ${this.backoffMs}ms`);
-    this.scheduleReconnect();
+    this.session = {};
+    this.rest = '';
+    this.logger?.warn?.(`connect-dingtalk: socket transport failed: ${error instanceof Error ? error.message : String(error ?? 'closed')}`);
+    if (wasOpen) this.scheduleReconnect();
   }
 
   private scheduleReconnect(): void {
-    if (this.closedByUs || this.reconnectTimer !== undefined) return;
+    if (this.closedByUs || this.reconnectTimer.current !== undefined) return;
     const delay = this.backoffMs;
     this.backoffMs = Math.min(this.backoffMs * 2, RECONNECT_MAX_MS);
-    this.reconnectTimer = setTimeout(() => {
-      this.reconnectTimer = undefined;
+    const timer = setTimeout(() => {
+      if (this.reconnectTimer.current !== timer) return;
+      this.reconnectTimer.current = undefined;
+      if (this.closedByUs) return;
       void this.connect().catch((error) => {
+        // connect() owns failed-attempt retry. Do not arm a second timer here.
         this.logger?.error?.(`connect-dingtalk: reconnect attempt failed: ${String(error)}`);
-        this.scheduleReconnect();
       });
     }, delay);
+    timer.unref?.();
+    this.reconnectTimer.current = timer;
   }
 
   private handleFrame(frame: StompFrame): void {
     switch (frame.command) {
       case "CONNECTED": {
-        this.backoffMs = RECONNECT_BASE_MS;
         this.logger?.info?.("connect-dingtalk: CONNECTED, subscribing");
         this.sendFrame("SUBSCRIBE", { id: INBOUND_SUBSCRIPTION, destination: INBOUND_DESTINATION });
         this.startHeartbeat();

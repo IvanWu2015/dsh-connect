@@ -614,7 +614,7 @@ test("a card that expires and is re-presented keeps the same question and its st
     next,
   );
   await tick();
-  assert.equal(bridge.answerText("oc_1", "typed"), true);
+  assert.equal(bridge.answerText("oc_1", "typed", undefined, "ou_1"), true);
   await dispatched;
 
   // Every presentation of question 2 carries 2/2 — including the repeats.
@@ -647,7 +647,7 @@ test("a text-answered question still advances the step count for the next card",
     next,
   );
   await tick();
-  assert.equal(bridge.answerText("oc_1", "my typed answer"), true);
+  assert.equal(bridge.answerText("oc_1", "my typed answer", undefined, "ou_1"), true);
   const answer = await dispatched;
 
   assert.deepEqual(answer.answers, [
@@ -732,7 +732,7 @@ test("an option-free question is answered by a plain chat message", async () => 
   // parks on `answerText`, which the service calls for every non-command message.
   let accepted = false;
   for (let i = 0; i < 50 && !accepted; i += 1) {
-    accepted = bridge.answerText("oc_1", "D:\\projects\\demo");
+    accepted = bridge.answerText("oc_1", "D:\\projects\\demo", undefined, "ou_1");
     if (!accepted) await tick();
   }
   assert.equal(accepted, true);
@@ -763,7 +763,7 @@ test("a text reply unblocks a question whose card never resolves", async () => {
   assert.equal(bridge.pendingFor("oc_1"), true, "the question must be pending");
 
   // The user types the answer because tapping does nothing.
-  assert.equal(bridge.answerText("oc_1", "A"), true);
+  assert.equal(bridge.answerText("oc_1", "A", undefined, "ou_1"), true);
 
   // Must complete rather than hang: the assertion is that this promise settles.
   const answer = await dispatched;
@@ -798,7 +798,7 @@ test("an unanswered question presents its card once, not once per timeout", asyn
   assert.equal(bridge.pendingFor("oc_1"), true, "the question must still be waiting");
 
   // And the escape route still works: a typed answer unblocks it.
-  assert.equal(bridge.answerText("oc_1", "B"), true);
+  assert.equal(bridge.answerText("oc_1", "B", undefined, "ou_1"), true);
   const answer = await dispatched;
   assert.deepEqual(answer.answers, [{ id: "q1", selected: ["B"] }]);
   assert.equal(bridge.pendingFor("oc_1"), false);
@@ -859,7 +859,7 @@ test("a tap on the expired card redraws it at once, without waiting the backoff"
   );
 
   // Still answerable, and clean up so the process can exit.
-  assert.equal(bridge.answerText("oc_1", "A"), true);
+  assert.equal(bridge.answerText("oc_1", "A", undefined, "ou_1"), true);
   await dispatched;
 });
 
@@ -908,7 +908,7 @@ test("an abandoned question slows its redraws instead of going dead", async () =
   assert.equal(settled, false, "the question must still be waiting");
   assert.equal(bridge.pendingFor("oc_1"), true, "the interaction must still be pending");
   // The bound stops repainting, not waiting: a typed answer still lands.
-  assert.equal(bridge.answerText("oc_1", "A"), true);
+  assert.equal(bridge.answerText("oc_1", "A", undefined, "ou_1"), true);
 
   // Let the flow finish. Without this the interaction's re-present timer and its pending
   // waiter outlive the test, which keeps the whole process alive and makes the suite look
@@ -1023,7 +1023,7 @@ test("a question answered by text also has its buttons closed", async () => {
   );
   await tick();
 
-  assert.equal(bridge.answerText("oc_1", "B"), true);
+  assert.equal(bridge.answerText("oc_1", "B", undefined, "ou_1"), true);
   const answer = await dispatched;
   assert.deepEqual(answer.answers, [{ id: "q1", selected: ["B"] }]);
 
@@ -1124,7 +1124,7 @@ test("a text reply answers the LIVE question while a new turn is queued behind i
   assert.equal(bridge.pendingFor("oc_1"), true, "the question must be claimed by the chat");
 
   // The user types, as the card invited them to: it must become the answer, not a new turn.
-  assert.equal(bridge.answerText("oc_1", "B", "sess-old"), true);
+  assert.equal(bridge.answerText("oc_1", "B", "sess-old", "ou_1"), true);
 
   const answer = await dispatched;
   assert.deepEqual(answer.answers, [{ id: "q1", selected: ["B"] }]);
@@ -1159,7 +1159,7 @@ test("a text reply that belongs to another live session is not consumed as the a
 
   // A message with no session (a scheduled push, an older call shape) still answers the
   // live question: it cannot be attributed anywhere else.
-  assert.equal(bridge.answerText("oc_1", "A"), true);
+  assert.equal(bridge.answerText("oc_1", "A", undefined, "ou_1"), true);
   const answer = await dispatched;
   assert.deepEqual(answer.answers, [{ id: "q1", selected: ["A"] }]);
   assert.equal(bridge.pendingFor("oc_1"), false);

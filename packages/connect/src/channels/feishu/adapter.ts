@@ -4,11 +4,15 @@
  * streaming typewriter cards, and media — the adapter only maps DSH shapes.
  * @module dsh-connect/channels/feishu/adapter
  */
-import { createLarkChannel, adaptDefault, LoggerLevel, type CardActionEvent } from "@larksuiteoapi/node-sdk";
-import { createServer, type Server } from "node:http";
+import { createLarkChannel, EventDispatcher, LoggerLevel, type CardActionEvent } from "@larksuiteoapi/node-sdk";
+import { randomUUID } from "node:crypto";
+import { type Server } from "node:http";
+import { PassThrough } from "node:stream";
 import { readdir, rm, stat, writeFile, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, extname, join } from "node:path";
+import { createWebhookServer } from "../../webhook-body.js";
+import { verifyWebhookSignature } from "./webhook-auth.js";
 import type {
   ChannelAdapter,
   ChoiceOption,
@@ -359,6 +363,8 @@ interface NormalizedMsg {
 }
 
 interface PendingChoice {
+  /** Operator and generation of a prompt for this card. */
+  context?: { id?: string; senderKey?: string };
   resolve: (choice: string | undefined) => void;
   /**
    * The expiry timer, tagged onto the entry so a timer can prove it still
@@ -401,6 +407,15 @@ export class FeishuAdapter implements ChannelAdapter {
   readonly id = "feishu";
   private readonly channel: LarkChannel;
   private readonly pendingChoices = new Map<string, PendingChoice>();
+  /** Chats in which this adapter owns or is presenting interactive cards. */
+  private readonly cardChats = new Set<string>();
+  private readonly choiceShutdowns = new Set<() => void>();
+  /** Operator owner of a live prompt; follows the card as it is redrawn. */
+  private readonly cardOwners = new Map<string, string>();
+  private readonly pendingTimers = new Map<string, NodeJS.Timeout>();
+  /** Keep a reviver's owner after its prompt retires until its expiry UI is
+   * replaced, superseded or explicitly cleared. */
+  private readonly reviveOwners = new Map<string, string>();
   /** Cards whose prompt just retired: their taps are mid-redraw noise, not staleness. */
   private readonly absorbingChoices = new Map<string, NodeJS.Timeout>();
   /**
@@ -439,6 +454,8 @@ export class FeishuAdapter implements ChannelAdapter {
   private readonly transport: "websocket" | "webhook";
   private readonly webhookPort: number;
   private readonly webhookPath: string;
+  private readonly verificationToken?: string;
+  private readonly encryptKey?: string;
   private readonly threadIsolation: boolean;
   private server?: Server;
   private handler?: (msg: InboundMessage) => void | Promise<void>;
@@ -458,6 +475,8 @@ export class FeishuAdapter implements ChannelAdapter {
     this.transport = config.transport ?? "websocket";
     this.webhookPort = config.webhookPort ?? 9000;
     this.webhookPath = config.webhookPath ?? "/";
+    this.verificationToken = config.verificationToken ?? process.env.FEISHU_VERIFICATION_TOKEN;
+    this.encryptKey = config.encryptKey ?? process.env.FEISHU_ENCRYPT_KEY;
     this.threadIsolation = config.threadIsolation ?? false;
     this.channel = createLarkChannel({
       appId,
@@ -540,6 +559,7 @@ export class FeishuAdapter implements ChannelAdapter {
     let fileFailed = 0;
     let firstImageError: string | undefined;
     let firstFileError: string | undefined;
+    const localKey = `local-${randomUUID()}`;
     for (const r of resources) {
       const isImage = r.type === "image";
       const target = isImage ? images : files;
@@ -547,8 +567,8 @@ export class FeishuAdapter implements ChannelAdapter {
         const buf = await this.downloadMessageResource(msg.messageId, r.fileKey, r.type);
         const dir = isImage ? imagesDir : filesDir;
         const name = isImage
-          ? `${msg.messageId}-${r.fileKey.replace(/[^a-zA-Z0-9]/g, "_")}`
-          : `${msg.messageId}-${sanitizeFileName(r.fileName ?? `${r.type}-${r.fileKey}`)}`;
+          ? `${localKey}-${r.fileKey.replace(/[^a-zA-Z0-9]/g, "_")}`
+          : `${localKey}-${sanitizeFileName(r.fileName ?? `${r.type}-${r.fileKey}`)}`;
         const file = join(dir, name);
         await writeFile(file, buf);
         target.push(file);
@@ -650,13 +670,21 @@ export class FeishuAdapter implements ChannelAdapter {
       // chatKey (hence its own DSH session). The base chat id still drives the
       // allowlist gate above.
       const threadId = this.threadIsolation ? (msg as { root_id?: string }).root_id : undefined;
+      // Keep the event identity stable across redelivery so the core's
+      // duplicate guard can suppress a replayed message. Attachment files
+      // already have a per-download unique temp name.
+      // Events without native IDs must not get two identities: deliveryRef
+      // routes the callback to the agent and msg.messageId is separately used
+      // to download resources. Keep both stable per webhook event in the core.
+      if (!msg.messageId) msg.messageId = `local-${randomUUID()}`;
+      const deliveryRef = msg.messageId;
       await this.handler?.({
         channel: "feishu",
         chatKey: encodeChatKey(msg.chatId, threadId),
         chatType: msg.chatType,
         senderKey: msg.senderId,
         text: msg.content,
-        replyRef: msg.messageId,
+        replyRef: deliveryRef,
         ...(dl.images.length > 0 ? { images: dl.images } : {}),
         ...(dl.files.length > 0 ? { files: dl.files } : {}),
         ...(dl.imageError === undefined ? {} : { imageError: dl.imageError }),
@@ -668,11 +696,20 @@ export class FeishuAdapter implements ChannelAdapter {
     });
 
     this.channel.on("cardAction", (evt: CardActionEvent) => {
+      // A callback's chat is part of the routing identity. Sender admission
+      // alone must not let a valid user drive another chat's card or notices.
+      if (!this.cardChats.has(evt.chatId)) return;
       // A tap on the expired card's "tap to continue" button has no live prompt behind it:
       // expiry retired the listener on purpose, and the bridge is re-presenting on its own
       // schedule. Hand the revive straight to whoever is waiting on this card so the question
       // is drawn again immediately, instead of telling the user the action has expired.
       if (choiceIdOf(evt) === "revive") {
+        const owner = this.pendingChoices.has(evt.messageId)
+          ? this.cardOwners.get(evt.messageId) : this.reviveOwners.get(evt.messageId);
+        if (owner !== undefined && evt.operator?.openId !== owner) {
+          this.logger?.warn?.(`connect-feishu: ignored an owned card action from a non-owner (chat=${evt.chatId})`);
+          return;
+        }
         const revive = this.pendingRevives.get(evt.messageId);
         if (revive !== undefined) {
           revive();
@@ -741,7 +778,14 @@ export class FeishuAdapter implements ChannelAdapter {
         );
         return;
       }
-      pending.resolve(choiceIdOf(evt));
+      const choice = choiceIdOf(evt);
+      const pendingOwner = this.cardOwners.get(evt.messageId);
+      if (pendingOwner !== undefined && evt.operator?.openId !== pendingOwner) {
+        this.logger?.warn?.(`connect-feishu: ignored an owned card action from a non-owner (chat=${evt.chatId})`);
+        return;
+      }
+      if (evt.operator?.openId === undefined && pendingOwner !== undefined) return;
+      pending.resolve(choice);
     });
 
     this.channel.on("reject", (evt: unknown) => {
@@ -766,15 +810,95 @@ export class FeishuAdapter implements ChannelAdapter {
     if (this.transport === "webhook") {
       // TS marks LarkChannel#dispatcher private even though it is public at
       // runtime; the SDK ships no exported type for it either.
-      const dispatcher = (this.channel as unknown as { dispatcher: never }).dispatcher;
-      const handler = adaptDefault(this.webhookPath, dispatcher, { autoChallenge: true });
-      this.server = createServer((req, res) => {
-        void handler(req, res).catch((error: unknown) => {
+      const dispatcher = (this.channel as unknown as { dispatcher: { decrypt?: (input: { encrypt: string }) => unknown; invoke: (data: Record<string, unknown>) => Promise<unknown> } }).dispatcher;
+      this.server = createWebhookServer((req, res) => {
+        // Authenticate the actual wire bytes before allowing any challenge or
+        // dispatch to inspect the SDK-decoded envelope.
+        void (async () => {
+          const chunks: Buffer[] = [];
+          for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+          const raw = Buffer.concat(chunks);
+          const path = new URL(req.url ?? "/", "http://localhost").pathname;
+          if (path === this.webhookPath && !verifyWebhookSignature(req.headers, raw, this.verificationToken, this.encryptKey)) {
+            res.statusCode = 401;
+            res.setHeader("Connection", "close");
+            res.end("invalid webhook signature");
+            return;
+          }
+          // The adapter cap forwarded a live byte stream. Rebuild that stream
+          // after authentication and hand the SDK the same one-pass interface.
+          const stream = new PassThrough();
+          const proxy: any = Object.create(req);
+          Object.assign(proxy, {
+            complete: false, url: req.url, method: req.method, headers: req.headers,
+            rawHeaders: req.rawHeaders, socket: req.socket,
+          });
+          for (const key of ["read", "pipe", "on", "once", "pause", "resume", "setEncoding", "removeListener", "off", "destroy"] as const) {
+            Object.defineProperty(proxy, key, { value: (stream as any)[key].bind(stream), configurable: true });
+          }
+          Object.defineProperty(proxy, Symbol.asyncIterator, { value: () => stream[Symbol.asyncIterator](), configurable: true });
+          Object.defineProperty(proxy, "forEach", { value: (event: string, callback: (value?: unknown) => void): void => {
+            if (!["data", "end", "error", "close"].includes(event)) return;
+            stream.once(event, value => callback(value));
+            if (event !== "error") stream.once("error", error => callback(error));
+          }, configurable: true });
+          res.once("close", () => stream.destroy());
+          stream.end(raw);
+          if (path !== this.webhookPath) {
+            res.statusCode = 404;
+            res.end();
+            return;
+          }
+          let body: unknown;
+          try { body = JSON.parse(raw.toString("utf8")); }
+          catch { res.statusCode = 400; res.end("invalid JSON"); return; }
+          if (typeof body !== "object" || body === null || Array.isArray(body)) {
+            res.statusCode = 400; res.end("invalid event envelope"); return;
+          }
+          const envelope = body as { type?: unknown; challenge?: unknown; token?: unknown; encrypt?: unknown };
+          const encrypt = typeof envelope.encrypt === "string" ? envelope.encrypt : undefined;
+          const decrypt = (dispatcher as unknown as { requestHandle?: { aesCipher?: { decrypt?: (data: string) => string } } }).requestHandle?.aesCipher?.decrypt?.bind((dispatcher as unknown as { requestHandle: { aesCipher: unknown } }).requestHandle.aesCipher);
+          if (Object.hasOwn(envelope, "encrypt") && (encrypt === undefined || !this.encryptKey || typeof decrypt !== "function")) {
+            res.statusCode = 400; res.end("invalid encrypted event"); return;
+          }
+          let decoded: { type?: unknown; challenge?: unknown; token?: unknown };
+          try {
+            decoded = encrypt === undefined ? envelope : JSON.parse(decrypt!(encrypt)) as typeof decoded;
+          } catch { res.statusCode = 400; res.end("invalid encrypted event"); return; }
+          if (encrypt !== undefined && (typeof decoded !== "object" || decoded === null)) {
+            res.statusCode = 400; res.end("invalid encrypted event"); return;
+          }
+          if (decoded.type === "url_verification") {
+            if (typeof decoded.challenge !== "string") { res.statusCode = 400; res.end("invalid challenge"); return; }
+            if (this.verificationToken !== undefined && decoded.token !== this.verificationToken) {
+              res.statusCode = 401; res.end("invalid verification token"); return;
+            }
+            if (this.verificationToken === undefined && this.encryptKey === undefined) {
+              res.statusCode = 401; res.end("missing webhook credentials"); return;
+            }
+            res.setHeader("Content-Type", "application/json; charset=utf-8");
+            res.end(JSON.stringify({ challenge: decoded.challenge })); return;
+          }
+          if (this.verificationToken !== undefined && decoded.token !== undefined && decoded.token !== this.verificationToken) {
+            res.statusCode = 401; res.end("invalid verification token"); return;
+          }
+          // Dispatcher.invoke authenticates/decrypts the original signed event
+          // again and handles acknowledgement, replay control and fan-out.
+          // SDK authentication reads headers from the event object itself.
+          // Pass verified wire fields, not the raw stream proxy; the SDK's own
+          // verification still runs and dispatch acknowledges callbacks.
+          const event = Object.assign(Object.create({ headers: req.headers }), body) as Record<string, unknown>;
+          const response = await dispatcher.invoke(event);
+          res.setHeader("Content-Type", "application/json; charset=utf-8");
+          res.end(JSON.stringify(response));
+        })().catch((error: unknown) => {
           this.logger?.error?.(`connect-feishu: webhook dispatch failed: ${String(error)}`);
-          res.statusCode = 500;
-          res.end("internal error");
+          if (!res.headersSent) {
+            res.statusCode = 500;
+            res.end("internal error");
+          } else if (!res.writableEnded) res.end();
         });
-      });
+      }, 2 * 1024 * 1024);
       await new Promise<void>((resolve, reject) => {
         this.server!.once("error", reject);
         this.server!.listen(this.webhookPort, () => {
@@ -797,6 +921,10 @@ export class FeishuAdapter implements ChannelAdapter {
    */
   disposeExtra?: () => void;
 
+  /** Shutdown retired the prompt; late sends may disarm their cards but cannot rebind callbacks. */
+  private shuttingDown = false;
+  private choiceAbort = new AbortController();
+
   async stop(): Promise<void> {
     // Take the process net down first: this adapter is going away, so its
     // transport failures must stop being absorbed.
@@ -808,10 +936,27 @@ export class FeishuAdapter implements ChannelAdapter {
     if (server !== undefined) {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+    // Retire choices before awaiting the transport; an in-flight first send
+    // must also release its caller even if the SDK never settles disconnect.
+    this.shuttingDown = true;
+    this.choiceAbort.abort();
+    for (const shutdown of this.choiceShutdowns) shutdown();
+    this.choiceShutdowns.clear();
     // Cancel outstanding choice/stale timers so stop() doesn't leave handles
     // that fire after disconnect.
-    for (const pending of this.pendingChoices.values()) clearTimeout(pending.timer);
+    for (const pending of this.pendingChoices.values()) {
+      clearTimeout(pending.timer);
+      // The callback has to deliver a messageId (from the bound-owner check),
+      // not merely call the internal finish function. Otherwise the outer
+      // Promise remains pending forever when shutdown retires a scoped card.
+      pending.resolve(undefined);
+    }
     this.pendingChoices.clear();
+    this.cardOwners.clear();
+    this.pendingTimers.clear();
+    this.reviveOwners.clear();
+    this.pendingRevives.clear();
+    this.cardChats.clear();
     for (const timer of this.absorbingChoices.values()) clearTimeout(timer);
     this.absorbingChoices.clear();
     for (const timer of this.staleTimers) clearTimeout(timer);
@@ -892,15 +1037,17 @@ export class FeishuAdapter implements ChannelAdapter {
   }
 
   /**
-   * Deliver a local file to the chat. The SDK uploads the source itself:
-   * images are sent inline, everything else as an attachment.
+   * Deliver file bytes to the chat. The SDK accepts Buffer sources directly:
+   * fix the upload while reading into it once, instead of reopening by path.
    */
-  async sendFile(target: OutboundTarget, filePath: string, options?: { filename?: string }): Promise<void> {
-    const filename = options?.filename ?? basename(filePath);
+  async sendFile(target: OutboundTarget, data: Buffer, options?: { filename?: string }): Promise<void> {
+    if (!Buffer.isBuffer(data)) throw new TypeError("Feishu sendFile requires file bytes");
+    const filename = options?.filename ?? "file";
+    const source = Buffer.from(data);
     if (classifyFeishuFile(filename) === "image") {
-      await this.channel.send(this.chatIdOf(target.chatKey), { image: { source: filePath } }, this.sendOpts(target));
+      await this.channel.send(this.chatIdOf(target.chatKey), { image: { source } }, this.sendOpts(target));
     } else {
-      await this.channel.send(this.chatIdOf(target.chatKey), { file: { source: filePath, fileName: filename } }, this.sendOpts(target));
+      await this.channel.send(this.chatIdOf(target.chatKey), { file: { source, fileName: filename } }, this.sendOpts(target));
     }
   }
 
@@ -943,32 +1090,85 @@ export class FeishuAdapter implements ChannelAdapter {
     updateMessageId?: string,
     signal?: AbortSignal,
     onPresented?: (messageId: string) => void,
+    context?: import("../../types.js").ChoiceContext,
   ): Promise<ChoiceResult> {
-    if (signal?.aborted === true) {
+    // Register before the async send: a valid first tap may arrive while its
+    // presentation response is still pending.
+    this.cardChats.add(this.chatIdOf(target.chatKey));
+    if (signal?.aborted === true || this.shuttingDown) {
       // Cancelled before anything went out: nothing to present, nothing to
       // await. The caller owns `updateMessageId` and will replace or close it.
       return { choice: undefined, messageId: updateMessageId ?? "" };
     }
-    const columnsPerRow = prompt.columnsPerRow ?? 2;
-    const card = buildChoiceCard(prompt, columnsPerRow);
-
-    let messageId: string;
-    if (updateMessageId !== undefined) {
-      messageId = updateMessageId;
-    } else {
-      ({ messageId } = await this.channel.send(
-        this.chatIdOf(target.chatKey),
-        { card },
-        { ...(target.replyRef === undefined ? {} : { replyTo: target.replyRef }) },
-      ));
-    }
-
+    // The owner is the caller's prompt scope, never an arbitrary tap in a
+    // shared chat. The legacy target fallback also covers callers with no scope.
+    const ownerKey = context?.senderKey ?? prompt.ownerKey ?? (prompt.ownerScoped ? undefined : target.senderKey);
+    const scopedPrompt = ownerKey === undefined ? prompt : { ...prompt, ownerKey };
+    const promptContextId = context?.id;
+    if (ownerKey !== undefined) this.cardChats.add(this.chatIdOf(target.chatKey));
+    const columnsPerRow = scopedPrompt.columnsPerRow ?? 2;
+    const card = buildChoiceCard(scopedPrompt, columnsPerRow);
+    let boundId = updateMessageId ?? "";
     let resolvePending!: (r: ChoiceResult) => void;
-    const pending = new Promise<ChoiceResult>((resolve) => { resolvePending = resolve; });
+    let pendingSettled = false;
+    const pending = new Promise<ChoiceResult>((resolve) => {
+      resolvePending = (result) => {
+        if (pendingSettled) return;
+        pendingSettled = true;
+        resolve(result);
+      };
+    });
+
+    if (updateMessageId === undefined) {
+      // Settle on abort without waiting for the network. If the remote send
+      // completes later, the card is still addressed to the caller (via
+      // onPresented), but this cancelled prompt never registers as a listener.
+      let settleDuringSend: (() => void) | undefined;
+      const onSendAbort = (): void => settleDuringSend?.();
+      signal?.addEventListener("abort", onSendAbort, { once: true });
+      this.choiceAbort.signal.addEventListener("abort", onSendAbort, { once: true });
+      try {
+        const sending = this.channel.send(
+          this.chatIdOf(target.chatKey),
+          { card },
+          { ...(target.replyRef === undefined ? {} : { replyTo: target.replyRef }) },
+        );
+        const abort = new Promise<void>((resolve) => { settleDuringSend = resolve; });
+        let shutdown: () => void = () => undefined;
+        const closed = new Promise<void>(resolve => { shutdown = () => resolve(); });
+        this.choiceShutdowns.add(shutdown);
+        const sent = await Promise.race([
+          sending.then(result => ({ result })),
+          abort.then(() => undefined),
+          closed.then(() => undefined),
+        ]).finally(() => { signal?.removeEventListener("abort", onSendAbort); this.choiceAbort.signal.removeEventListener("abort", onSendAbort); this.choiceShutdowns.delete(shutdown); });
+        if (sent === undefined || (signal as AbortSignal | undefined)?.aborted === true) {
+          void sending.then((result) => {
+            if (result.messageId !== "") {
+              onPresented?.(result.messageId);
+              if (this.transport === "websocket") void this.channel.updateCard(result.messageId, {
+                header: { title: { tag: "plain_text", content: this.t.menuExpired }, template: "grey" },
+                elements: [{ tag: "div", text: { tag: "plain_text", content: this.t.menuExpiredHint } }],
+              }).catch(() => undefined);
+            }
+          }, () => undefined);
+          resolvePending({ choice: undefined, messageId: sent?.result.messageId ?? "" });
+          return pending;
+        }
+        boundId = sent.result.messageId;
+      } catch (error) {
+        signal?.removeEventListener("abort", onSendAbort);
+        throw error;
+      }
+    }
+    if ((signal as AbortSignal | undefined)?.aborted === true) {
+      if (boundId !== "") onPresented?.(boundId); // A reused card exists already, so the caller can close it.
+      resolvePending({ choice: undefined, messageId: boundId });
+      return pending;
+    }
 
     // The card this prompt currently listens on. It moves if the in-place
     // update fails and the prompt has to be re-sent as a fresh card.
-    let boundId = messageId;
 
     /** Drop the live entry for `id` WITHOUT stopping the expiry timer. */
     const unbind = (id: string): void => {
@@ -979,23 +1179,52 @@ export class FeishuAdapter implements ChannelAdapter {
     const retire = (id: string): void => {
       const live = this.pendingChoices.get(id);
       if (live === undefined) return;
+      const owner = this.cardOwners.get(id);
+      if (owner !== undefined) this.reviveOwners.set(id, owner);
+      this.cardOwners.delete(id);
+      if (this.pendingTimers.get(id) === live.timer) this.pendingTimers.delete(id);
       this.pendingChoices.delete(id);
       clearTimeout(live.timer);
       this.absorbChoice(id);
     };
-
-    const finish = (choice: string | undefined): void => {
-      const id = boundId;
-      retire(id);
-      resolvePending({ choice, messageId: id });
+    // Abandoning a delayed send must only remove a choice created by this
+    // invocation. It must never clear the timer of an earlier prompt on the
+    // same card (that timer would not have seen an update's replacement).
+    const retireOwned = (id: string, ownTimer: NodeJS.Timeout): void => {
+      const live = this.pendingChoices.get(id);
+      if (live?.timer !== ownTimer) return;
+      const owner = this.cardOwners.get(id);
+      if (owner !== undefined) this.reviveOwners.set(id, owner);
+      this.cardOwners.delete(id);
+      if (this.pendingTimers.get(id) === ownTimer) this.pendingTimers.delete(id);
+      this.pendingChoices.delete(id);
+      clearTimeout(ownTimer);
+      this.absorbChoice(id);
     };
 
+    const finish = (choice: string | undefined, reportedId?: string): void => {
+      const id = boundId;
+      // A prior prompt's late tap, retry, abort or response is not allowed to
+      // retire a newer prompt that has reused the same card id.
+      const live = this.pendingChoices.get(id);
+      if (live?.resolve !== finish) return;
+      retire(id);
+      // Answering or cancelling ends this prompt's scope once. The interaction
+      // bridge uses this to retire a superseded card without affecting tabs.
+      context?.onResolved?.(choice);
+      if (reportedId !== undefined && reportedId !== id) onPresented?.(reportedId);
+      resolvePending({ choice, messageId: reportedId ?? id });
+    };
+
+    let timedOut = false;
+    let boundTimer: NodeJS.Timeout | undefined;
     const timer = setTimeout(() => {
       // Only the prompt that is still live may expire the card. A menu reuses
       // its card id across steps, so without this check a retired step's timer
       // would tear down whichever prompt replaced it.
       if (this.pendingChoices.get(boundId)?.timer !== timer) return;
       const id = boundId;
+      this.pendingRevives.delete(id);
       // The prompt is STILL WAITING, so the card must stay usable.
       //
       // The old expiry retired the listener and greyed the card out. On a real turn that left
@@ -1006,6 +1235,7 @@ export class FeishuAdapter implements ChannelAdapter {
       // So the button becomes a revive: one tap re-arms the prompt. That satisfies the flood
       // complaint too — the card is not rewritten every minute; it becomes a single stable
       // "tap to continue" that costs nothing while nobody is there.
+      const retiredOwner = this.reviveOwners.get(id) ?? this.cardOwners.get(id);
       retire(id);
       // Registered BEFORE the redraw, so the button works the moment it is visible.
       this.pendingRevives.set(id, () => {
@@ -1015,6 +1245,7 @@ export class FeishuAdapter implements ChannelAdapter {
         // revive silently did nothing — a promise resolves once, so the second call was a
         // no-op and the bridge never heard the tap. Expiry now leaves the promise pending and
         // only marks the card as sleeping, so this resolve is the first and only one.
+        if (retiredOwner !== undefined) this.reviveOwners.set(id, retiredOwner);
         resolvePending({ choice: "revive", messageId: id });
       });
       void (async () => {
@@ -1043,6 +1274,9 @@ export class FeishuAdapter implements ChannelAdapter {
         // the bridge already handles an unanswered question on its own schedule.
       })();
     }, choiceTimeoutMs);
+    // Bind synchronously on the first usable card. A fresh send must not return
+    // control to a reused card before installing its own listener. For updates,
+    // the update call below moves the listener once its target has been chosen.
 
     /**
      * Install the tap listener on `id`. Registering BEFORE the async card
@@ -1050,8 +1284,46 @@ export class FeishuAdapter implements ChannelAdapter {
      * updateCard is still in flight, and a tap with no live listener reads as
      * "this action has expired" — the menu appears to swallow it.
      */
-    const bind = (id: string): void => {
+    const bind = (id: string): PendingChoice => {
       boundId = id;
+      if (this.shuttingDown) {
+        // Do not leave stop() awaiting disconnect while this prompt's caller
+        // is still waiting for an answer.
+        resolvePending({ choice: undefined, messageId: id });
+        // A late send cannot rearm a prompt after stop() has retired its map.
+        this.cardOwners.delete(id);
+        this.pendingTimers.delete(id);
+        this.reviveOwners.delete(id);
+        this.pendingRevives.delete(id);
+        this.absorbChoice(id);
+        void this.channel.updateCard(id, {
+          header: { title: { tag: "plain_text", content: this.t.menuExpired }, template: "grey" },
+          elements: [{ tag: "div", text: { tag: "plain_text", content: this.t.menuExpiredHint } }],
+        }).catch(() => undefined);
+        return { resolve: () => undefined, timer };
+      }
+      const previous = this.pendingChoices.get(id);
+      // A quiet prompt keeps its old listener while an ordinary prompt may
+      // reuse the same id after its update lands. Only the former inherits;
+      // otherwise a new owner could inherit a previous participant's scope.
+      const owner = scopedPrompt.ownerKey !== undefined
+        ? String(scopedPrompt.ownerKey)
+        : previous?.context?.id !== undefined ? previous.context.senderKey
+          : previous === undefined && target.senderKey !== undefined ? String(target.senderKey) : undefined;
+      if (previous === undefined || previous.timer !== timer) this.cardOwners.delete(id);
+      if (owner !== undefined) {
+        this.cardOwners.set(id, owner);
+        this.reviveOwners.set(id, owner);
+      } else {
+        this.cardOwners.delete(id);
+        this.reviveOwners.delete(id);
+      }
+      if (previous === undefined || previous.context?.id === undefined) this.pendingRevives.delete(id);
+      if (previous === undefined || previous.timer !== timer) this.pendingTimers.set(id, timer);
+      // Binding a fresh prompt must not cancel its TTL merely because the
+      // adapter previously issued another card. Its own expiry releases the
+      // card whose id it actually bound.
+      boundTimer = timer;
       // This card is live again: cancel any absorber left over from the
       // previous step so the very next tap is taken, not swallowed.
       const absorbing = this.absorbingChoices.get(id);
@@ -1060,14 +1332,41 @@ export class FeishuAdapter implements ChannelAdapter {
         this.absorbingChoices.delete(id);
         this.staleTimers.delete(absorbing);
       }
-      this.pendingChoices.set(id, { resolve: (choice) => finish(choice), timer });
+      let completed = false;
+      const entry: PendingChoice = { resolve: () => undefined, timer, ...(owner === undefined ? {} : { context: { id: `${id}:${timer[Symbol.toPrimitive]()}`, senderKey: owner, ...(context?.onResolved === undefined ? {} : { onResolved: context.onResolved }) } }) };
+      this.pendingTimers.set(id, timer);
+      void pending.then(() => {
+        if (completed) return;
+        completed = true;
+        if (this.pendingTimers.get(id) === timer) {
+          this.pendingTimers.delete(id);
+          this.cardOwners.delete(id);
+        }
+        if (this.reviveOwners.get(id) === owner) this.reviveOwners.delete(id);
+      });
+      // finish() is the single owner of settlement for taps, cancellation and
+      // timers. A separate closure here made the outer abort path reject its
+      // own live entry when a listener-side callback was used.
+      entry.resolve = finish;
+      // Each listener owns its own entry. Binding a later prompt to the same card
+      // replaces the slot but does not cancel the previous entry's timer.
+      this.pendingChoices.set(id, entry);
+      return entry;
     };
-    // Keep the entry keyed by the *current* card, not the one captured above.
-    bind(messageId);
+    let bindingEntry: PendingChoice | undefined;
+    const originalOwner = this.cardOwners.get(boundId);
+    if (updateMessageId !== undefined && originalOwner !== undefined && scopedPrompt.ownerKey !== undefined && scopedPrompt.ownerKey !== originalOwner) {
+      // A card being edited still belongs to its current presenter. Reject this
+      // scope change before touching its listeners, without retiring the owner.
+      const deferred = setTimeout(() => resolvePending({ choice: undefined, messageId: boundId }), 0);
+      deferred.unref?.();
+      return pending;
+    }
+    if (updateMessageId === undefined || prompt.quiet === true) bindingEntry = bind(boundId);
     // Report the id now, while the card is on screen and the choice is still pending.
     // The caller needs it to close the card after a *typed* answer, which settles the
     // question without this promise ever resolving.
-    onPresented?.(messageId);
+    onPresented?.(boundId);
     // A caller that already gave up must not leave a listener behind: without this the
     // prompt stays registered forever when the bridge settled the question (a typed answer,
     // a cancellation) between the `signal.aborted` check at the top and this binding.
@@ -1095,6 +1394,8 @@ export class FeishuAdapter implements ChannelAdapter {
       return pending;
     }
     if (updateMessageId !== undefined) {
+      const beforeUpdate = bindingEntry;
+      const updateTimer = timer;
       // Reuse the existing card when possible so a menu chain stays on one card.
       //
       // Never trust the id we were HANDED: a close retried by the outbound-retry wrapper, a card
@@ -1105,35 +1406,82 @@ export class FeishuAdapter implements ChannelAdapter {
       // while verifying it landed: the card is read back and must show THIS prompt's title and
       // options. Anything else — a failed update, a replaced card, a card that now shows a
       // different question — falls back to re-sending, which is the only path that is honest.
-      const landed = await this.updateInPlace(updateMessageId, card, prompt).catch((error: unknown) => {
+      const targetId = bindingEntry !== undefined ? boundId : updateMessageId;
+      const landed = await this.updateInPlace(targetId, card, scopedPrompt).catch((error: unknown) => {
         this.logger?.warn?.(`connect-feishu: menu card update failed (${String(error)}); sending a fresh card`);
         return false;
       });
       // The card was rewritten in place: the tap listener bound above already covers it, so
       // nothing else to do. Unbinding here would disarm the card the user is looking at.
-      if (landed) return pending;
+      if (landed) {
+        if (beforeUpdate !== undefined && beforeUpdate.timer !== updateTimer) {
+          // A quiet replacement may have been presented while the update
+          // was in flight. Do not overwrite it with the request we started
+          // from. If it belongs to another owner, admit no tap here.
+          if (beforeUpdate.context?.senderKey !== undefined && prompt.ownerKey !== beforeUpdate.context.senderKey) {
+            unbind(targetId);
+            const buffered = setTimeout(() => resolvePending({ choice: undefined, messageId: targetId }), 0);
+            buffered.unref?.();
+          }
+          return pending;
+        }
+        void this.channel.updateCard(targetId, {
+          header: { title: { tag: "plain_text", content: this.t.menuExpired }, template: "grey" },
+          elements: [{ tag: "div", text: { tag: "plain_text", content: this.t.menuExpired } }],
+        }).catch(() => undefined);
+        bindingEntry = bind(targetId);
+        return pending;
+      }
       // The previous card could not be rewritten. It can no longer be the target of anything —
       // `onPresented` moves the caller to the fresh card — which makes leaving it live a trap
       // rather than a harmless leftover. So the abandoned card is disarmed explicitly.
       // Best-effort: the fresh card is the one that matters and must not be blocked by this.
       void this.channel
-        .updateCard(updateMessageId, {
+        .updateCard(targetId, {
           header: { title: { tag: "plain_text", content: this.t.menuExpired }, template: "grey" },
           elements: [{ tag: "div", text: { tag: "plain_text", content: this.t.menuExpiredHint } }],
         })
         .catch(() => undefined);
       // The expiry timer must survive, since the fresh card inherits it.
-      unbind(updateMessageId);
+      const previousBinding = bindingEntry !== undefined ? targetId : undefined;
+      let sendMayBeAbandoned = false;
       try {
+        if (previousBinding !== undefined) {
+          // A cleared retry may still run on the same physical card. Disarm
+          // the previous prompt locally, but do not cancel its timer here.
+          unbind(previousBinding);
+          // Record that this invocation can be timed out while its send is
+          // in flight. If it is replayed it must not bind another listener.
+          bindingEntry = undefined;
+          sendMayBeAbandoned = true;
+        }
+        else {
+          void this.channel
+            .updateCard(updateMessageId, {
+              header: { title: { tag: "plain_text", content: this.t.menuExpired }, template: "grey" },
+              elements: [{ tag: "div", text: { tag: "plain_text", content: this.t.menuExpiredHint } }],
+            })
+            .catch(() => undefined);
+        }
         const sent = await this.channel.send(this.chatIdOf(target.chatKey), { card }, { ...(target.replyRef === undefined ? {} : { replyTo: target.replyRef }) });
-        bind(sent.messageId);
+        if ((signal as AbortSignal | undefined)?.aborted === true || timedOut || (sendMayBeAbandoned && boundTimer !== timer)) {
+          if (sent.messageId !== "") onPresented?.(sent.messageId);
+          // Cancel only a discarded fresh send's own listener and timer. An
+          // older entry on this card belongs to a different sending attempt.
+          if (bindingEntry === undefined && this.pendingChoices.get(boundId)?.timer === timer) {
+            retireOwned(boundId, timer);
+          }
+          finish(undefined, sent.messageId);
+          return pending;
+        }
+        bindingEntry = bind(sent.messageId);
         // The card moved, so the id the caller holds is now stale — report the one
         // that is actually on screen, or a later close would target the dead card.
         onPresented?.(sent.messageId);
       } catch (sendError) {
         this.logger?.warn?.(`connect-feishu: fresh menu card send failed (${String(sendError)})`);
         // Nothing rendered: keep listening on the original card.
-        bind(updateMessageId);
+        bindingEntry = bind(targetId);
       }
     }
     return pending;
@@ -1167,8 +1515,18 @@ export class FeishuAdapter implements ChannelAdapter {
       return true;
     }
     if (shown === undefined) return true;
-    const labels = prompt.options.map((option) => option.label);
-    const matches = shown.title === prompt.title && labels.every((label) => shown.labels.includes(label));
+    // Compare the entire displayed choice row. The raw read-back may contain the
+    // unpadded option names, while a button grid layout pads its captions.
+    const labels = Array.isArray(shown.labels) && shown.labels.every(label => typeof label === "string")
+      ? shown.labels.map(label => label.trim())
+      : undefined;
+    // Compare the actual requested captions (trimmed), not padded/truncated
+    // visual button text: read-back exposes title + every full option label.
+    const expected = prompt.options.map(option => option.label.trim());
+    const matches = shown.title === prompt.title
+      && labels !== undefined
+      && labels.length === expected.length
+      && labels.every((label, index) => label === expected[index]);
     if (!matches) {
       this.logger?.warn?.(
         `connect-feishu: card ${messageId} still shows ${JSON.stringify(shown)} after the update; re-sending ${JSON.stringify(prompt.title)}`,

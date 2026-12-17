@@ -122,6 +122,7 @@ export class DingtalkService extends Service {
 
 interface ConnectLike {
   registerAdapter(adapter: unknown): void;
+  isChatAllowed?(channel: string, chatKey: string, senderKey: string): boolean;
 }
 
 /**
@@ -145,7 +146,7 @@ export function register(connect: ConnectLike | undefined, config: DingtalkConfi
     } else {
       try {
         const adapter = new DingtalkStreamAdapter(
-          { ...stream, clientId, clientSecret, language: config.language },
+          { ...stream, clientId, clientSecret, language: config.language, isChatAllowed: connect.isChatAllowed?.bind(connect) },
           ctx.logger,
         );
         connect.registerAdapter(adapter);

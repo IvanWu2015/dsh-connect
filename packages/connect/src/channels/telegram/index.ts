@@ -22,6 +22,7 @@ export const Config = z.object({
   requireMention: z.boolean(),
   pollingTimeoutSeconds: z.number().min(1).max(60),
   baseUrl: z.string(),
+  stateDir: z.string(),
   /**
    * Access control for *this* channel. Telegram's user and chat ids are numeric,
    * so they cannot share a list with Feishu's `ou_`/`oc_` ids. Empty means
@@ -33,11 +34,17 @@ export const Config = z.object({
 
 interface ConnectLike {
   registerAdapter(adapter: unknown): void;
+  isChatAllowed?(channel: string, chatKey: string, senderKey: string): boolean;
+  readonly config?: { readonly stateDir?: string };
 }
 
 function start(connect: ConnectLike, config: TelegramConfig, logger?: { warn?: (...args: unknown[]) => void }): void {
   try {
-    const adapter = new TelegramAdapter(config, logger);
+    // The loader is required for access gating; fallback to a local adapter
+    // would bypass the core check during the same plugin's apply.
+    const gate = connect.isChatAllowed?.bind(connect);
+    const stateDir = config.stateDir ?? connect.config?.stateDir;
+    const adapter = new TelegramAdapter({ ...config, ...(stateDir === undefined ? {} : { stateDir }), ...(gate ? { isAllowed: gate } : {}) }, logger);
     connect.registerAdapter(adapter);
     void adapter.start().catch((error) => {
       logger?.warn?.(`connect-telegram: start failed: ${String(error)}`);
@@ -74,5 +81,6 @@ export function apply(ctx: Context, config: TelegramConfig | null = {}): void {
   if (connect === undefined) {
     throw new Error("connect-telegram: the dsh-connect service is not present; load it before this adapter");
   }
+  if (typeof connect.isChatAllowed !== "function") throw new Error("connect-telegram: the host allowlist must be available before starting");
   register(connect, config, ctx);
 }

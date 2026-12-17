@@ -164,8 +164,8 @@ test("telegramFileMethod picks sendPhoto vs sendDocument by extension", () => {
 // network while the adapter's own logic stays fully under test.
 
 /** Build an adapter whose Bot API is a recording stub. */
-function makeAdapter({ requireMention = true, logger } = {}) {
-  const adapter = new TelegramAdapter({ botToken: "test:token", requireMention }, logger);
+function makeAdapter({ requireMention = true, logger, isAllowed } = {}) {
+  const adapter = new TelegramAdapter({ botToken: "test:token", requireMention, ...(isAllowed ? { isAllowed } : {}) }, logger);
   const calls = [];
   /** fileId → the result `downloadFileToTemp` should resolve. */
   const downloads = new Map();
@@ -174,8 +174,9 @@ function makeAdapter({ requireMention = true, logger } = {}) {
   const client = {
     config: {},
     async sendMessage(chatId, text, opts = {}) {
-      calls.push({ method: "sendMessage", chatId, text, opts });
-      return { message_id: (nextMessageId += 1) };
+      const messageId = (nextMessageId += 1);
+      calls.push({ method: "sendMessage", chatId, messageId, text, opts });
+      return { message_id: messageId };
     },
     async editMessageText(chatId, messageId, text, opts = {}) {
       calls.push({ method: "editMessageText", chatId, messageId, text, opts });
@@ -189,8 +190,8 @@ function makeAdapter({ requireMention = true, logger } = {}) {
       calls.push({ method: "sendPhoto", chatId, photoPath, caption, opts });
       return {};
     },
-    async sendDocument(chatId, documentPath, opts) {
-      calls.push({ method: "sendDocument", chatId, documentPath, opts });
+    async sendDocument(chatId, documentPath, filename, opts) {
+      calls.push({ method: "sendDocument", chatId, documentPath, filename, opts });
       return {};
     },
     async downloadFileToTemp(fileId, fileName) {
@@ -370,6 +371,7 @@ test("telegram adapter: sendText replies into the originating chat with HTML esc
     {
       method: "sendMessage",
       chatId: "42",
+      messageId: 701,
       text: "<b>a &lt; b</b>",
       opts: { parse_mode: "HTML", reply_to_message_id: 99, disable_web_page_preview: true },
     },
@@ -390,8 +392,8 @@ test("telegram adapter: sendCard prefixes @-mentions", async () => {
 
 test("telegram adapter: sendFile routes by extension to sendPhoto / sendDocument", async () => {
   const { adapter, calls } = makeAdapter();
-  await adapter.sendFile({ chatKey: "42", chatType: "p2p", replyRef: "99" }, "C:\\tmp\\chart.png");
-  await adapter.sendFile({ chatKey: "42", chatType: "p2p", replyRef: "99" }, "/tmp/report.pdf");
+  await adapter.sendFile({ chatKey: "42", chatType: "p2p", replyRef: "99" }, Buffer.from("image"), { filename: "chart.png" });
+  await adapter.sendFile({ chatKey: "42", chatType: "p2p", replyRef: "99" }, Buffer.from("pdf"), { filename: "report.pdf" });
   assert.deepEqual(
     calls.map((c) => c.method),
     ["sendPhoto", "sendDocument"],
@@ -409,9 +411,12 @@ test("telegram adapter: a callback query settles the pending choice and clears i
   // Wait for `promptChoice` to register its keys before tapping.
   for (let i = 0; i < 50 && adapter["pendingChoices"].size === 0; i++) await new Promise((r) => setTimeout(r, 5));
   const sent = calls.find((c) => c.method === "sendMessage");
-  assert.equal(sent.opts.reply_markup.inline_keyboard[0][0].callback_data, "choice:a");
+  assert.ok(sent, "fixture did not send a card");
+  const first = sent.opts.reply_markup.inline_keyboard.flat().find(button => button.text === "A");
+  const second = sent.opts.reply_markup.inline_keyboard.flat().find(button => button.text === "B");
+  assert.match(first.callback_data, /^choice:/);
 
-  await feed(adapter, { update_id: 1, callback_query: { id: "cb1", data: "choice:b", message: { chat: { id: 42 } } } });
+  await feed(adapter, { update_id: 1, callback_query: { id: "cb1", data: second.callback_data, from: { id: 7 }, message: { chat: { id: 42, type: "private" }, message_id: calls.find(c => c.method === "sendMessage").messageId ?? 701 } } });
   const result = await pending;
   assert.equal(result.choice, "b");
   assert.equal(calls.find((c) => c.method === "answerCallbackQuery").text, adapter["t"].choiceDone);
@@ -421,13 +426,53 @@ test("telegram adapter: a callback query settles the pending choice and clears i
 
   // A second tap on the now-dead keyboard is reported as expired rather than
   // resolving a prompt nobody is waiting on.
-  await feed(adapter, { update_id: 2, callback_query: { id: "cb2", data: "choice:b", message: { chat: { id: 42 } } } });
+  await feed(adapter, { update_id: 2, callback_query: { id: "cb2", data: second.callback_data, from: { id: 7 }, message: { chat: { id: 42, type: "private" }, message_id: 701 } } });
   assert.equal(calls.at(-1).text, adapter["t"].choiceExpired);
+});
+
+test("telegram adapter: unauthorized callback cannot choose or retire a pending prompt", async () => {
+  const { adapter, calls } = makeAdapter({ isAllowed: (_c, _chat, sender) => sender === "7" });
+  const pending = adapter.promptChoice({ chatKey: "42", chatType: "p2p", senderKey: "7" }, {
+    title: "choose", options: [{ id: "yes", label: "Yes" }, { id: "no", label: "No" }],
+  });
+  const buttons = calls.find(c => c.method === "sendMessage").opts.reply_markup.inline_keyboard.flat();
+  const yes = buttons.find(b => b.text === "Yes").callback_data;
+  const no = buttons.find(b => b.text === "No").callback_data;
+  await feed(adapter, { update_id: 1, callback_query: { id: "spoof", from: { id: 999 }, data: yes, message: { chat: { id: 42, type: "private" }, message_id: 701 } } });
+  await feed(adapter, { update_id: 2, callback_query: { id: "real", from: { id: 7 }, data: no, message: { chat: { id: 42, type: "private" }, message_id: 701 } } });
+  assert.equal((await pending).choice, "no");
+});
+
+test("telegram adapter: authorization is checked before downloading attachments", async () => {
+  const { adapter, calls } = makeAdapter({ requireMention: false, isAllowed: (_c, _chat, sender) => sender === "7" });
+  const seen = collecting(adapter);
+  await feed(adapter, { update_id: 1, message: { message_id: 1, chat: { id: -10, type: "supergroup" }, from: { id: 999 }, caption: "look", photo: [{ file_id: "not-allowed", file_unique_id: "x" }] } });
+  assert.equal(calls.filter(c => c.method === "downloadFileToTemp").length, 0, "unauthorized message must not download");
+  assert.equal(seen.length, 0);
+});
+
+test("telegram adapter: a newer prompt retires the old owner instead of accepting old taps", async () => {
+  const { adapter, calls } = makeAdapter();
+  const target = { chatKey: "42", chatType: "p2p", senderKey: "7", replyRef: "100" };
+  const prompt = { title: "one", options: [{ id: "old", label: "Old" }] };
+  const first = adapter.promptChoice(target, prompt, undefined, undefined, undefined, { id: "generation-1" });
+  await new Promise(r => setImmediate(r));
+  const oldMessage = calls.find(c => c.method === "sendMessage");
+  assert.ok(oldMessage, "fixture did not post the first card");
+  const oldData = oldMessage.opts.reply_markup.inline_keyboard[0][0].callback_data;
+  const cardRef = encodeMessageRef(target.chatKey, oldMessage.messageId);
+  const second = adapter.promptChoice(target, { title: "two", options: [{ id: "new", label: "New" }] }, cardRef, undefined, undefined, { id: "generation-2" });
+  assert.equal((await first).choice, undefined);
+  await new Promise(r => setImmediate(r));
+  const newData = calls.at(-1).opts.reply_markup.inline_keyboard[0][0].callback_data;
+  await feed(adapter, { update_id: 1, callback_query: { id: "old", from: { id: 7 }, data: oldData, message: { chat: { id: 42, type: "private" }, message_id: oldMessage.messageId } } });
+  await feed(adapter, { update_id: 2, callback_query: { id: "new", from: { id: 7 }, data: newData, message: { chat: { id: 42, type: "private" }, message_id: oldMessage.messageId } } });
+  assert.equal((await second).choice, "new");
 });
 
 test("telegram adapter: a non-choice callback query is acknowledged and ignored", async () => {
   const { adapter, calls } = makeAdapter();
-  await feed(adapter, { update_id: 1, callback_query: { id: "cb1", data: "other:thing", message: { chat: { id: 42 } } } });
+  await feed(adapter, { update_id: 1, callback_query: { id: "cb1", data: "other:thing", from: { id: 7 }, message: { chat: { id: 42, type: "private" }, message_id: 701 } } });
   assert.deepEqual(calls, [{ method: "answerCallbackQuery", id: "cb1", text: undefined }]);
 });
 
@@ -449,9 +494,12 @@ test("telegram adapter: streamText truncates past the 4096-character API cap", a
   // would see the streaming card fail rather than a clipped answer.
   await adapter.streamText({ chatKey: "42", chatType: "p2p" }, chunksOf("x".repeat(5000)));
   assert.equal(calls[0].method, "sendMessage");
-  assert.equal(calls[0].text, `${"x".repeat(4000)}\n\n…`);
-  assert.equal(calls[1].method, "editMessageText");
-  assert.equal(calls[1].messageId, calls[0].method === "sendMessage" ? 701 : undefined);
+  for (const [index, call] of calls.entries()) {
+    assert.ok(call.text.length <= 4096, `call ${index}`);
+    assert.equal(call.text.endsWith("…"), false);
+  }
+  assert.ok(calls.every(c => c.method === "sendMessage"));
+  assert.equal(calls.map(c => c.text).join(""), "x".repeat(5000));
 });
 
 test("telegram adapter: a failed stream flush keeps the text for the next one", async () => {
@@ -472,5 +520,7 @@ test("telegram adapter: a failed stream flush keeps the text for the next one", 
   assert.ok(warnings[0].includes("429 Too Many Requests"));
   // The retry carries the whole answer, not the delta that followed the
   // failure — a delta-only retry would deliver "…" and silently lose the rest.
-  assert.equal(calls[0].text, `${"y".repeat(4000)}\n\n…`);
+  for (const call of calls) assert.ok(call.text.length <= 4096);
+  assert.ok(calls.length >= 2);
+  assert.equal(calls.map(c => c.text).join(""), "y".repeat(5000));
 });

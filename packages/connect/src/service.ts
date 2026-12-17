@@ -14,6 +14,7 @@ import { InteractionBridge } from "./interaction.js";
 import { InboundDedup } from "./dedup.js";
 import { withOutboundRetry, type RetryOptions } from "./retry.js";
 import { ReminderStore, type ScheduledReminder } from "./scheduler.js";
+import { ReminderLedger } from "./reminder-ledger.js";
 import { messages } from "./i18n.js";
 
 /** Minimal workspace registry face used by the connect service (typed loosely to avoid a hard dependency). */
@@ -92,6 +93,8 @@ export class ConnectService extends Service {
   /** Persistent chat-level reminders (`/remind`) + the delivery loop. */
   readonly reminders: ReminderStore;
   private reminderTimer?: NodeJS.Timeout;
+  private reminderTick?: Promise<void>;
+  private readonly reminderReceipts: ReminderLedger;
   private workspacesRegistered = false;
 
   constructor(ctx: Context, config: ConnectConfig | null = {}) {
@@ -138,6 +141,7 @@ export class ConnectService extends Service {
       (channel, chatKey) => this.runners.get(runnerKey(channel, chatKey))?.drivingSessionId,
     );
     this.reminders = new ReminderStore(this.config.stateDir);
+    this.reminderReceipts = new ReminderLedger(this.config.stateDir);
     this.startReminderLoop();
   }
 
@@ -154,9 +158,13 @@ export class ConnectService extends Service {
   private startReminderLoop(): void {
     const CHECK_MS = 15_000;
     const timer = setInterval(() => {
-      void this.fireDueReminders().catch((error) => {
+      if (this.reminderTick !== undefined) return;
+      const tick = Promise.resolve().then(() => this.fireDueReminders()).catch((error) => {
         this.ctx.logger?.error?.(`connect: reminder tick failed: ${String(error)}`);
+      }).finally(() => {
+        if (this.reminderTick === tick) this.reminderTick = undefined;
       });
+      this.reminderTick = tick;
     }, CHECK_MS);
     timer.unref?.();
     this.reminderTimer = timer;
@@ -169,18 +177,38 @@ export class ConnectService extends Service {
     }
   }
 
-  /** Deliver every due reminder and mark it fired (kept unfired on failure to retry). */
+  /** Reserve, deliver, then commit the fired marker. A persistent reservation
+   * prevents an uncommitted message from being sent again after retry/restart. */
   private async fireDueReminders(): Promise<void> {
     const t = messages(this.config.language);
-    for (const reminder of this.reminders.due()) {
+    for (const reminder of await this.reminders.due()) {
       const adapter = this.adapters.get(reminder.channel);
       if (adapter === undefined) continue;
+      if (!this.reminderReceipts.claim(reminder)) {
+        if (!this.reminderReceipts.releaseRemoved(reminder)) {
+          this.ctx.logger?.warn?.(`connect: reminder delivery needs confirmation before retrying (${reminder.channel}/${reminder.chatKey})`);
+          continue;
+        }
+        // Returning true for an already absent ledger means no transport is
+        // authorized; a failed claim on an empty or blocked ledger must not send.
+        continue;
+      }
       try {
         await adapter.sendText(
-          { chatKey: reminder.chatKey, chatType: reminder.chatType },
+          {
+            chatKey: reminder.chatKey,
+            chatType: reminder.chatType,
+            ...(reminder.chatType === "group" && reminder.channel !== "web" && reminder.ownerKey !== ""
+              ? { atUsers: [reminder.ownerKey] }
+              : {}),
+          },
           t.reminderFired(reminder.text),
         );
-        this.reminders.markFired(reminder.id);
+        if (!this.reminders.markFired(reminder.id)) {
+          this.ctx.logger?.warn?.(`connect: reminder delivery not persisted (${reminder.channel}/${reminder.chatKey}); waiting for confirmation`);
+        } else if (!this.reminderReceipts.complete(reminder)) {
+          this.ctx.logger?.warn?.(`connect: reminder delivery ledger needs confirmation (${reminder.channel}/${reminder.chatKey})`);
+        }
       } catch (error) {
         this.ctx.logger?.warn?.(`connect: reminder delivery failed (${reminder.channel}/${reminder.chatKey}): ${String(error)}`);
       }
@@ -421,7 +449,7 @@ export class ConnectService extends Service {
     // `pendingFor` alone used to decide that, which is exactly the conflation.
     if (!msg.text.trim().startsWith("/") && this.interaction.pendingFor(msg.chatKey)) {
       const waitingSession = this.runners.get(runnerKey(msg.channel, msg.chatKey))?.drivingSessionId;
-      if (this.interaction.answerText(msg.chatKey, msg.text, waitingSession)) return;
+      if (this.interaction.answerOwnedText(msg.chatKey, msg.text, waitingSession, msg.senderKey)) return;
       this.ctx.logger?.warn?.(
         `connect: text reply was not usable as an answer (${msg.channel}/${msg.chatKey}); passing it to the runner`,
       );

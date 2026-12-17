@@ -129,24 +129,23 @@ The **liveness heartbeat** is repeating chatter ("still here"), so only `full` g
 
 | Aspect | Value |
 |---|---|
-| DSH version | `^0.2.0-rc.2` (peer `@deepseek-ai/dsh-agent`, `dsh-llm`, `dsh-session`) |
-| Cordis | `^4.0.1` |
+| DSH version | `^0.3.0-rc.2` (`engines.dsh`) |
+| Cordis | `^4.2.0` |
 | Node.js | ≥ 20 (ESM, `NodeNext`) |
-| Last verified | **2026-10-10** against DSH `0.2.0-rc.2` on Windows — host load, Feishu WebSocket transport, the web-settings pane, and an end-to-end round trip against a live `dsh` host (the E2E suite's live leg) |
+| Last verified | **2026-12-17** against DSH `0.3.0-rc.3` on Windows — host load, a real Feishu reply, the complete automated suite, and an end-to-end round trip against an isolated live `dsh` host |
 
-**Keep the peer range in step with the host.** Upstream ships no changelog or
-migration guide, so a stale range is the only thing standing between this plugin
-and silent breakage: DSH `0.1.5-rc.2` deleted the `Session.events` accessor and
-the `assistant/chunk` event type outright, and every `dsh-*` package is versioned
-on the same line. When you upgrade DSH, bump `peerDependencies` (and
-`devDependencies`) for `dsh-agent`, `dsh-llm` and `dsh-session` together, re-run
-`tsc`, and re-run the test suite — a range that no longer overlaps the host
-version is the signal that the bridge needs another migration.
+**Keep compatibility declarations and SDK usage in step with the host.** DSH
+reads `engines.dsh` before the older SDK peer ranges; a compatible declaration
+is not a substitute for migrating runtime interfaces. This update moves Session
+event reads to `readEvents()` and uses only type imports for the SDK's service
+interfaces. The SDK regression suite runs against the target versions; platform
+operators upgrading DSH should run the complete test suite and verify their
+enabled channel before deployment.
 
 DSH refuses to load a plugin whose range does not cover it, so a stale range is
-at least loud: installing `0.9.0` on `0.2.0-rc.2` is rejected with *"may cause
-crashes or data loss"* before anything runs. `0.9.3` is the version that covers
-`0.2.0-rc.2`; see [Upgrading from 0.9.0](#upgrading-from-090).
+at least loud: a manifest with no matching declaration is rejected with *"may
+cause crashes or data loss"* before anything runs. Version exemptions are not
+part of this upgrade.
 
 The plugin runs on the DSH **Host plane** (process-level singleton services), not inside an agent preset.
 

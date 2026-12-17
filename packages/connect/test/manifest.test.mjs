@@ -55,6 +55,19 @@ test("the workspace manifest parses strictly too", () => {
   assert.equal(parsed.private, true);
 });
 
+test("the declared DSH compatibility contract matches the migrated SDK APIs", () => {
+  const parsed = JSON.parse(rawText(MANIFEST));
+  assert.equal(parsed.engines?.dsh, "^0.3.0-rc.2");
+  assert.equal(parsed.peerDependencies["@deepseek-ai/cordis"], "^4.2.0");
+  for (const component of ["agent", "llm", "session"]) {
+    assert.equal(parsed.peerDependencies[`@deepseek-ai/dsh-${component}`], "^0.3.0-rc.2");
+  }
+  const connector = rawText(path.join(PKG_DIR, "lib", "runner.js"));
+  assert.doesNotMatch(connector, /import \{[^}]*\b(?:AgentRegistry|SessionStore)\b[^}]*\} from "@deepseek-ai\/dsh-/);
+  assert.doesNotMatch(connector, /(?:\.session|session)\.snapshotEvents\(/);
+  assert.match(connector, /summarizeTurn\(await (?:agent\.session|session)\.readEvents\(\), (?:firstSeq|firstSeq\s*\+\s*1)\)/);
+});
+
 test("the version is a plain semver at the top level, and appears exactly once", () => {
   const text = rawText(MANIFEST);
   const parsed = JSON.parse(text);

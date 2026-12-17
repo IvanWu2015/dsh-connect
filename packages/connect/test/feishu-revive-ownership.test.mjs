@@ -1,0 +1,31 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {FeishuAdapter,setChoiceTimeoutForTests} from '../lib/channels/feishu/adapter.js';
+
+test('Feishu revive button obeys the original prompt owner, event chat and card', async t=>{
+  setChoiceTimeoutForTests(50);
+  t.after(()=>setChoiceTimeoutForTests(60_000));
+  const adapter=new FeishuAdapter({appId:'fixture',appSecret:'fixture',transport:'websocket'});
+  const handlers={};let cards=0;
+  adapter.channel={on(name,handler){handlers[name]=handler;},async connect(){},async disconnect(){},async updateCard(){},async send(){return{messageId:'om_owner_card_'+(++cards)};}};
+  await adapter.start(); t.after(()=>adapter.stop());
+  const pending=adapter.promptChoice({chatKey:'oc_owner',chatType:'p2p'},{title:'Choose',ownerKey:'ou_owner',options:[{id:'yes',label:'Yes'}]},undefined,undefined,undefined,{senderKey:'ou_owner'});
+  await new Promise(resolve=>setImmediate(resolve));
+  const id='om_owner_card_1';
+  assert.equal(adapter.pendingChoices.has(id),true);
+  const revive=(chatId,openId)=>handlers.cardAction({chatId,messageId:id,operator:{openId},action:{tag:'button',value:{revive:'1'}}});
+  revive('oc_other','ou_owner');
+  assert.equal(adapter.pendingChoices.has(id),true,'a foreign chat must not retire the owner prompt');
+  revive('oc_owner','ou_intruder');revive('oc_owner',undefined);
+  assert.equal(adapter.pendingChoices.has(id),true,'a non-owner or operatorless callback must not retire the owner prompt');
+  await new Promise(resolve=>setTimeout(resolve,75));
+  assert.equal(adapter.pendingRevives.has(id),true,'precondition: expired prompt has a reviver');
+  revive('oc_owner','ou_intruder');revive('oc_owner',undefined);revive('oc_other','ou_owner');revive('oc_unknown','ou_owner');
+  assert.equal(adapter.pendingRevives.has(id),true,'another chat or sender must not claim the sleeping prompt');
+  revive('oc_owner','ou_owner');
+  revive('oc_owner','ou_owner');
+  assert.equal((await pending).choice,'revive');
+  assert.equal(adapter.pendingRevives.has(id),false,'the first legitimate revive consumes the handler');
+  revive('oc_owner','ou_owner');
+  assert.equal(adapter.pendingRevives.has(id),false,'a second revive cannot replay the retired approval');
+});

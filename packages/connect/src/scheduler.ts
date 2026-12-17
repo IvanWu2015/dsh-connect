@@ -10,8 +10,8 @@
  * @module dsh-connect/scheduler
  */
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { resolve } from "node:path";
+import { readState, replaceFile } from "./state-write.js";
 
 import { resolveStateDir } from "./state-dir.js";
 
@@ -96,6 +96,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 export class ReminderStore {
   private readonly file: string;
   private reminders: ScheduledReminder[] = [];
+  private writable = true;
 
   constructor(stateDir?: string) {
     this.file = resolve(resolveStateDir({ stateDir }), "reminders.json");
@@ -148,20 +149,24 @@ export class ReminderStore {
     return false;
   }
 
-  markFired(id: string): void {
+  markFired(id: string): boolean {
     const reminder = this.reminders.find((r) => r.id === id);
-    if (reminder === undefined || reminder.fired === true) return;
+    if (reminder === undefined || reminder.fired === true) return true;
     reminder.fired = true;
-    this.save();
+    if (this.save()) return true;
+    // A failed save must not leave an apparent delivered marker in the live
+    // store. A later restart would otherwise see an unfired row in the primary
+    // and send again; callers can distinguish a committed fire and retry.
+    reminder.fired = undefined;
+    return false;
   }
 
   private load(): void {
-    try {
-      const raw = readFileSync(this.file, "utf8");
-      const parsed: unknown = JSON.parse(raw);
-      if (!Array.isArray(parsed)) return;
-      const out: ScheduledReminder[] = [];
-      for (const item of parsed) {
+    const loaded = readState(this.file, input => Array.isArray(input) && input.every(isRecord) ? input : undefined);
+    const missing = (loaded.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT";
+    if (loaded.recovered || (loaded.error !== undefined && !missing)) this.writable = false;
+    const out: ScheduledReminder[] = [];
+      for (const item of loaded.value ?? []) {
         if (!isRecord(item)) continue;
         if (typeof item.channel !== "string" || typeof item.chatKey !== "string") continue;
         out.push({
@@ -177,9 +182,6 @@ export class ReminderStore {
         });
       }
       this.reminders = out;
-    } catch {
-      // Missing or corrupt file: start empty.
-    }
   }
 
   /**
@@ -191,12 +193,7 @@ export class ReminderStore {
    * restart" and only the caller can say that to the user.
    */
   private save(): boolean {
-    try {
-      mkdirSync(dirname(this.file), { recursive: true });
-      writeFileSync(this.file, JSON.stringify(this.reminders, null, 2), "utf8");
-      return true;
-    } catch {
-      return false;
-    }
+    if (!this.writable) return false;
+    return replaceFile(this.file, JSON.stringify(this.reminders, null, 2));
   }
 }

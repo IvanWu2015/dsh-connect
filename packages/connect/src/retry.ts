@@ -69,8 +69,8 @@ export function withOutboundRetry(adapter: ChannelAdapter, options: RetryOptions
     onInbound: (handler) => adapter.onInbound(handler),
     sendText: (target, text) => retry(() => adapter.sendText(target, text), options),
     sendCard: (target, card) => retry(() => adapter.sendCard(target, card), options),
-    promptChoice: (target, prompt, updateMessageId, signal) =>
-      retry(() => adapter.promptChoice(target, prompt, updateMessageId, signal), {
+    promptChoice: (target, prompt, updateMessageId, signal, onPresented, context) =>
+      retry(() => adapter.promptChoice(target, prompt, updateMessageId, signal, onPresented, context), {
         ...options,
         // A cancelled prompt is a decision, not a failure: retrying it would
         // re-present a card the caller is actively retiring.
@@ -83,7 +83,7 @@ export function withOutboundRetry(adapter: ChannelAdapter, options: RetryOptions
     // feature test in `runner.ts`).
     ...(adapter.sendFile === undefined
       ? {}
-      : { sendFile: (target: OutboundTarget, filePath: string, opts?: { filename?: string }) => adapter.sendFile!(target, filePath, opts) }),
+      : { sendFile: (target: OutboundTarget, bytes: Buffer, opts?: { filename?: string }) => adapter.sendFile!(target, bytes, opts) }),
     ...(adapter.connectionStatus === undefined
       ? {}
       : { connectionStatus: () => adapter.connectionStatus!() }),

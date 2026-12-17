@@ -39,7 +39,8 @@ export class WebAdapter implements ChannelAdapter {
   private readonly pollIntervalMs: number;
   private pollTimer?: NodeJS.Timeout;
   private unsubscribe?: () => void;
-  private readonly knownMirrors = new Map<string, string>(); // sessionId -> chatKey
+  private readonly knownMirrors = new Map<string, string>(); // sessionId -> source
+  private readonly mirrorsBySource = new Map<string, string>(); // source -> sessionId
 
   /**
    * Create a WebAdapter instance.
@@ -66,11 +67,8 @@ export class WebAdapter implements ChannelAdapter {
   async start(): Promise<void> {
     // Subscribe to binding changes for real-time detection
     this.unsubscribe = this.bindings.onChange((binding, changeType) => {
-      if (binding.webMirrorSessionId !== undefined) {
-        this.recordMirror(binding);
-      } else if (changeType === "delete") {
-        this.knownMirrors.delete(binding.sessionId);
-      }
+      const source = `${binding.channel}:${binding.chatKey}`;
+      this.recordMirror(binding, changeType);
     });
 
     // Initial scan for existing mirrors
@@ -96,20 +94,37 @@ export class WebAdapter implements ChannelAdapter {
     }
   }
 
+  private removeMirrorsFor(source: string, keep?: string): void {
+    const previous = this.mirrorsBySource.get(source);
+    if (previous === undefined) return;
+    if (previous !== keep && this.knownMirrors.get(previous) === source) this.knownMirrors.delete(previous);
+    if (keep === undefined || keep === "") this.mirrorsBySource.delete(source);
+    else if (previous !== keep) this.mirrorsBySource.set(source, keep);
+  }
+
   /**
-   * Record a newly-detected mirror session. Mirror tracking is purely
-   * bookkeeping: the mirror is visible in DSH Web through the session store
-   * itself, and synthesizing an inbound "mirror created" message here would
-   * spin up a spurious web runner and burn a real agent turn — so we do NOT
-   * route anything through the handler.
+   * Mirror tracking is purely bookkeeping: the mirror is visible in DSH Web
+   * through the session store itself. Never synthesize a "mirror created"
+   * inbound message here (that would burn a spurious agent turn).
    */
-  private recordMirror(binding: ChatBinding): void {
+  private recordMirror(binding: ChatBinding, changeType?: "add" | "update" | "delete"): void {
     const sessionId = binding.webMirrorSessionId;
-    if (sessionId === undefined) return;
-    const chatKey = `${binding.channel}:${binding.chatKey}`;
-    if (!this.knownMirrors.has(sessionId)) {
-      this.knownMirrors.set(sessionId, chatKey);
+    const source = `${binding.channel}:${binding.chatKey}`;
+    if (changeType === "delete" || sessionId === undefined || sessionId === "") {
+      this.removeMirrorsFor(source);
+      return;
     }
+    const current = this.bindings.get !== undefined ? this.bindings.get(binding.channel, binding.chatKey) : binding;
+    if (current === undefined || current.webMirrorSessionId !== sessionId) {
+      this.removeMirrorsFor(source);
+      return;
+    }
+    const previous = this.mirrorsBySource.get(source);
+    if (previous !== undefined && previous !== sessionId && this.knownMirrors.get(previous) === source) {
+      this.knownMirrors.delete(previous);
+    }
+    this.knownMirrors.set(sessionId, source);
+    this.mirrorsBySource.set(source, sessionId);
   }
 
   /**
@@ -118,12 +133,18 @@ export class WebAdapter implements ChannelAdapter {
    */
   private scanForMirrors(): void {
     try {
-      const bindings = this.bindings.list?.() ?? [];
-      for (const binding of bindings) {
-        if (binding.webMirrorSessionId !== undefined) {
-          this.recordMirror(binding);
+      if (this.bindings.list === undefined) return;
+      const observed = new Map<string, string>(), bySource = new Map<string, string>();
+      for (const binding of this.bindings.list()) {
+        if (binding.webMirrorSessionId !== undefined && binding.webMirrorSessionId !== "") {
+          const source = `${binding.channel}:${binding.chatKey}`;
+          observed.set(binding.webMirrorSessionId, source);
+          bySource.set(source, binding.webMirrorSessionId);
         }
       }
+      this.knownMirrors.clear(); this.mirrorsBySource.clear();
+      for (const [sessionId, source] of observed) this.knownMirrors.set(sessionId, source);
+      for (const [source, sessionId] of bySource) this.mirrorsBySource.set(source, sessionId);
     } catch {
       // BindingStore may not have list() in older versions — rely on events.
     }

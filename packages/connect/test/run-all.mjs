@@ -22,45 +22,16 @@
  * as success. The runner now propagates the real status.
  */
 import { spawn, spawnSync } from "node:child_process";
+import { readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
 
-const suites = [
-  "unit.test.mjs",
-  "feishu.test.mjs",
-  "feishu-network.test.mjs",
-  "feishu-tap-observability.test.mjs",
-  "telegram.test.mjs",
-  "dingtalk.test.mjs",
-  "web.test.mjs",
-  "settings-rpc.test.mjs",
-  "settings-service.test.mjs",
-  "feishu-onboarding.test.mjs",
-  "secret-disclosure.test.mjs",
-  "locale.test.mjs",
-  "readme-i18n.test.mjs",
-  "panel-state.test.mjs",
-  "client-bundle.test.mjs",
-  "rpc-client.test.mjs",
-  "credential-store.test.mjs",
-  "channels.test.mjs",
-  "web-settings-integration.test.mjs",
-  "web-settings-roundtrip.test.mjs",
-  "settings-model.test.mjs",
-  "channel-config-coverage.test.mjs",
-  "channel-status.test.mjs",
-  "apply.test.mjs",
-  "agent-scope.test.mjs",
-  "channel-runtime.test.mjs",
-  "interaction.test.mjs",
-  "settings-namespace.test.mjs",
-  "legacy-import.test.mjs",
-  "runner.test.mjs",
-  "manifest.test.mjs",
-  "plugin-export.test.mjs",
-];
+// Discover every suite instead of maintaining a hand-copied allowlist. The
+// previous list silently stopped running new regression suites when a feature
+// added a test file without also editing this runner.
+const suites = readdirSync(here).filter((name) => name.endsWith(".test.mjs")).sort();
 
 /**
  * Run a marker-reporting script and resolve as soon as it reports success.

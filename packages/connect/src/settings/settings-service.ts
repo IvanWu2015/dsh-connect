@@ -18,8 +18,8 @@
  *
  * @module dsh-connect/settings/settings-service
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { writeFileSync } from "node:fs";
+import { readState, replaceFile } from "../state-write.js";
 import { CHANNELS, secretConfigPath, withoutDotPath, type ChannelName } from "./channels.js";
 import type { SettingsService, SettingsSnapshot, SettingsWarningCode } from "./settings-rpc.js";
 import type { FeishuOnboardingRegistry, OnboardingStatus } from "./feishu-onboarding.js";
@@ -234,35 +234,39 @@ export function createSettingsService(options: SettingsServiceOptions = {}): Set
         return { ...initialConfig };
       }
     }
-    if (!statePath || !existsSync(statePath)) return { ...initialConfig };
-    try {
-      const value = JSON.parse(readFileSync(statePath, "utf8"));
-      return value && typeof value === "object" && !Array.isArray(value)
-        ? (value as Record<string, unknown>)
-        : {};
-    } catch (error) {
-      log(`failed to read settings state: ${String(error)}`);
-      return {};
-    }
+    if (!statePath) return { ...initialConfig };
+    const loaded = loadSettingsFile(statePath, true);
+    if (loaded.source === "missing") return { ...initialConfig };
+    if (loaded.error !== undefined) log(`failed to read settings state: ${String(loaded.error)}`);
+    return loaded.value ?? {};
   }
 
+  /** Keep fallback writes on the same replace-with-recovery path as bindings. */
   function persist(config: Record<string, unknown>) {
-    // No path is the documented in-memory mode, not a failed write.
-    if (!statePath) return;
-    try {
-      mkdirSync(dirname(statePath), { recursive: true });
-      writeFileSync(statePath, JSON.stringify(config, null, 2) + "\n");
-    } catch (error) {
-      // Swallowing here was a lie with a delay on it: `save()` goes on to
-      // return a snapshot of the value it just failed to store, the pane reads
-      // that as 「已保存」, and the setting is gone at the next restart. The
-      // code is forwarded verbatim to the browser (`PUBLIC_ERRORS`), so the
-      // pane's own failure path can report it instead.
-      log(`failed to write settings state: ${String(error)}`);
-      const err = new Error("save-failed") as Error & { code?: string };
-      err.code = "save-failed";
-      throw err;
+    if (!statePath) return structuredClone(config);
+    const existing = loadSettingsFile(statePath);
+    if (existing.source !== "primary" && existing.source !== "missing") {
+      log(existing.source === "backup" ? `settings primary unreadable, recovered earlier state is read-only: ${statePath}` : `failed to read settings state: ${String(existing.error)}`);
+      const failure = new Error("save-failed") as Error & { code?: string };
+      failure.code = "save-failed";
+      throw failure;
     }
+    const next = structuredClone({ ...(existing.value ?? {}), ...config });
+    const failure = new Error("save-failed") as Error & { code?: string };
+    failure.code = "save-failed";
+    if (!replaceFile(statePath, JSON.stringify(next, null, 2) + "\n", existing.source === "missing")) {
+      log(`failed to write settings state: ${statePath}`);
+      throw failure;
+    }
+    return next;
+  }
+
+  function loadSettingsFile(file: string, acceptBackup = false) {
+    const state = readState(file, value => value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined);
+    if (state.value !== undefined && state.recovered && acceptBackup) return { value: state.value, source: "backup" };
+    if (state.value !== undefined && !state.recovered) return { value: state.value, source: "primary" };
+    if (state.value === undefined && (state.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") return { source: "missing" };
+    return { source: "invalid", error: state.error ?? new Error("no valid settings generation") };
   }
 
   /**
@@ -474,8 +478,7 @@ export function createSettingsService(options: SettingsServiceOptions = {}): Set
         // read is already fresh — no waiting on the file watcher's debounce.
         return snapshot(readConfig());
       }
-      const next = { ...readConfig(), ...config };
-      persist(next);
+      const next = persist(config);
       return snapshot(next);
     },
     // The three onboarding endpoints exist only when this host has a registry.

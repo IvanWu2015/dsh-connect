@@ -97,7 +97,7 @@ export const CHANNEL_CONFIG_FIELDS = {
  */
 export const CHANNEL_PRESERVED_KEYS: Record<ChannelName, readonly string[]> = {
   feishu: [],
-  telegram: [],
+  telegram: ['stateDir'],
   // `defaultAt` is `{ mobiles?: string[]; userIds?: string[]; all?: boolean }`.
   dingtalk: ['defaultAt'],
   web: [],

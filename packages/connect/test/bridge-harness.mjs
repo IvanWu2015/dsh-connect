@@ -157,7 +157,12 @@ export function scriptedAgent(id, plan = {}) {
 
   const ctx = new Context();
   const events = [];
-  const session = { id, seq: 0, snapshotEvents: () => events.slice() };
+  const session = {
+    id,
+    seq: 0,
+    readEvents: async () => events.slice(),
+    snapshotEvents: () => { throw new TypeError("snapshotEvents is deprecated; use readEvents()"); },
+  };
   let seq = 0;
 
   const agent = {
@@ -170,6 +175,7 @@ export function scriptedAgent(id, plan = {}) {
     followupCalls: [],
     /** How many turns this agent has been asked to run. */
     async followup(message) {
+      await Promise.resolve();
       agent.followupCalls.push(message);
       /** 1-based turn counter, so a scripted plan can differ between the original and a retry. */
       const turnOrdinal = agent.followupCalls.length;

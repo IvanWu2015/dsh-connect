@@ -8,12 +8,14 @@
  * gone — so the two subscriptions are separate and both are required.
  * @module dsh-connect/runner
  */
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
+import { constants as fsConstants } from "node:fs";
 import { copyFile, readFile } from "node:fs/promises";
 import { basename, isAbsolute, join } from "node:path";
+import { readOutboundFile } from "./files.js";
 import type { Context } from "@deepseek-ai/cordis";
-import { SessionId, SessionStore, type Session, type SessionEvent } from "@deepseek-ai/dsh-session";
+import { SessionId, type Session, type SessionEvent, type SessionStore } from "@deepseek-ai/dsh-session";
 // `todo/write` and its `TodoItem` payload are declared by the todo tool, not by
 // dsh-session: the base bundle merges them into `SessionEventMap` at build time,
 // so this plugin only sees the event type if the declaring package is in the
@@ -21,7 +23,7 @@ import { SessionId, SessionStore, type Session, type SessionEvent } from "@deeps
 // and the entry is erased (`import type`) — no runtime import of the tool.
 import type { TodoItem } from "@deepseek-ai/dsh-tool-todo";
 import { renderSubtasks } from "./subtasks.js";
-import { AgentRegistry, type Agent, type AgentHandle, type ModelSelection } from "@deepseek-ai/dsh-agent";
+import type { Agent, AgentHandle, AgentRegistry, ModelSelection } from "@deepseek-ai/dsh-agent";
 import { createUserMessage, ReasoningEffortId, type ContentBlock } from "@deepseek-ai/dsh-llm";
 import type { ChannelAdapter, ChoiceOption, InboundMessage, OutboundTarget, SummaryCard, TurnOutcome, TurnReason } from "./types.js";
 import {
@@ -350,6 +352,9 @@ function describePreset(id: string | undefined): string {
 export class AgentRunner implements MenuHost {
   private readonly queue: InboundMessage[] = [];
   private running = false;
+  private turnFinished?: () => void;
+  /** Resolves when this runner's current work (including turns waiting on a lock) drains. */
+  readonly turnSettled = new Promise<void>(resolve => { this.turnFinished = resolve; });
 
   /**
    * Is a turn being driven by this runner right now?
@@ -478,6 +483,8 @@ export class AgentRunner implements MenuHost {
    */
   async dispose(): Promise<void> {
     this.disposed = true;
+    this.activeCompaction?.abort();
+    this.pauseWake?.();
     this.queue.length = 0;
     await this.disposeAgent();
     const binding = this.bindings.get(this.channel, this.chatKey);
@@ -523,6 +530,11 @@ export class AgentRunner implements MenuHost {
     // Track context usage while the turn runs so we can nudge the user to
     // compact before the window fills up (deduped to one nudge per turn).
     if (event.type === "request/context") {
+      if (this.lastContextAgentId !== undefined && this.lastContextAgentId !== session.id) {
+        this.lastContextSize = undefined;
+        this.lastContextWindow = undefined;
+      }
+      this.lastContextAgentId = session.id;
       if (typeof event.data.contextWindow === "number") {
         turn.contextWindow = event.data.contextWindow;
         // Mirrored onto the runner: the turn object is discarded at turn end,
@@ -537,6 +549,7 @@ export class AgentRunner implements MenuHost {
       if (usage !== undefined && typeof usage.inputTokens === "number") {
         turn.contextSize = usage.inputTokens;
         this.lastContextSize = usage.inputTokens;
+        this.lastContextAgentId = session.id;
         this.maybeNudgeContext(turn);
       }
     }
@@ -887,6 +900,7 @@ export class AgentRunner implements MenuHost {
     } finally {
       this.running = false;
       this.drivingAgentId = undefined;
+      this.turnFinished?.();
     }
   }
 
@@ -944,7 +958,10 @@ export class AgentRunner implements MenuHost {
       this.drivingAgentId = String(agent.id);
       let outcome = await this.driveAgent(agent, msg);
       outcome = await this.resumeIfTransient(msg, agent, outcome);
-      this.touchBinding(msg);
+      // An old turn finishing must never overwrite a replacement session's
+      // owner. Match live state even for bindings without an update() method.
+      const latest = this.bindings.get(this.channel, this.chatKey);
+      if (latest?.sessionId === agent.id && latest.ownerKey === msg.senderKey) this.touchBinding(msg);
 
       // Task-end stats: model, tokens, elapsed, and a compaction suggestion.
       await this.sendTurnStats(msg, outcome);
@@ -1485,7 +1502,9 @@ export class AgentRunner implements MenuHost {
       await this.maybeAutoCompact(agent, msg);
     }
 
-    const outcome = summarizeTurn(agent.session.snapshotEvents(), firstSeq);
+    // Compaction can replace a span committed within this turn. Keep the whole
+    // snapshot so the summary follows the compacted surface, not shadowed nodes.
+    const outcome = summarizeTurn(await agent.session.readEvents(), firstSeq);
     const text = outcome.text !== "" ? outcome.text : this.turn.lastText;
     this.turn = undefined;
     return { ...outcome, text };
@@ -1519,7 +1538,8 @@ export class AgentRunner implements MenuHost {
     for (let attempt = 1; attempt <= AgentRunner.MAX_RESUME_ATTEMPTS; attempt += 1) {
       if (!isResumableFailure(outcome.reason, outcome.code)) return outcome;
       // The user may have stopped the run between the failure and now; never resurrect what
-      // they asked to stop.
+      // they asked to stop. Re-check after the notice and after the backoff:
+      // both await an external operation while disposal can happen.
       if (this.disposed) return outcome;
       this.log(
         `connect: resuming after ${outcome.code ?? outcome.reason} in ${this.chatKey} (attempt ${attempt}/${AgentRunner.MAX_RESUME_ATTEMPTS})`,
@@ -1530,6 +1550,9 @@ export class AgentRunner implements MenuHost {
         .catch(() => undefined);
       await this.pause(this.autoResumeIntervalMs);
       if (this.disposed) return outcome;
+      // Another message may have removed the stopped agent while this retry
+      // was sleeping. A disposed agent must not be driven back to life.
+      if (this.agent !== agent || agent.ctx === undefined) return outcome;
       try {
         outcome = await this.driveAgent(agent, msg);
       } catch (error) {
@@ -1547,11 +1570,19 @@ export class AgentRunner implements MenuHost {
     return outcome;
   }
 
+  private pauseWake?: () => void;
+
   /** A cancellable pause, so disposing the runner does not leave a timer holding the process. */
   private pause(ms: number): Promise<void> {
     return new Promise((resolve) => {
-      const timer = setTimeout(resolve, ms);
+      const wake = (): void => {
+        if (this.pauseWake === wake) this.pauseWake = undefined;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(wake, ms);
       timer.unref?.();
+      this.pauseWake = wake;
     });
   }
 
@@ -1572,16 +1603,17 @@ export class AgentRunner implements MenuHost {
       const paths = await this.stageImages(rawImages);
       const locationText = paths.map((p) => `- ${p}`).join("\n");
 
-      const mainVision = await this.modelSupportsVision(this.agent?.options.provider, this.agent?.options.model);
+      const imageBlocks = await this.imageBlocks(paths);
+      const mainVision = imageBlocks.length > 0 || await this.modelSupportsVision(this.agent?.options.provider, this.agent?.options.model);
       if (mainVision) {
-        const imageBlocks = await this.imageBlocks(paths);
         if (imageBlocks.length > 0) {
           this.log(`connect: main model supports vision — passing ${imageBlocks.length} image block(s) directly`);
-          content.push(...imageBlocks);
         } else {
           this.log("connect: main model supports vision but image blocks failed to attach — falling back to paths");
-          content.push({ type: "text", text: this.t.imagesStaged(locationText, "") });
         }
+        // The model can receive the image natively and still needs the staged
+        // path: tools in the same turn must not lose access to the attachment.
+        content.push({ type: "text", text: this.t.imagesStaged(locationText, "") }, ...imageBlocks);
       } else {
         const description = await this.describeImages(paths);
         content.push({ type: "text", text: this.t.imagesStaged(locationText, description) });
@@ -1617,9 +1649,18 @@ export class AgentRunner implements MenuHost {
     }
     const staged: string[] = [];
     for (const p of paths) {
-      const target = join(dir, basename(p));
       try {
-        await copyFile(p, target);
+        // Preserve the unique path announced to each model turn. Two senders
+        // can attach files with the same display name, and an existing staged
+        // file must not be adopted or overwritten by a later arrival.
+        const identity = createHash("sha256").update(p).digest("hex").slice(0, 16);
+        const target = join(dir, `${identity}-${basename(p)}`);
+        try {
+          await copyFile(p, target, fsConstants.COPYFILE_EXCL);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+          await readFile(target, { flag: fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW });
+        }
         staged.push(target);
       } catch {
         staged.push(p);
@@ -1638,9 +1679,15 @@ export class AgentRunner implements MenuHost {
     }
     const staged: string[] = [];
     for (const p of paths) {
-      const target = join(dir, basename(p));
       try {
-        await copyFile(p, target);
+        const identity = createHash("sha256").update(p).digest("hex").slice(0, 16);
+        const target = join(dir, `${identity}-${basename(p)}`);
+        try {
+          await copyFile(p, target, fsConstants.COPYFILE_EXCL);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+          await readFile(target, { flag: fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW });
+        }
         staged.push(target);
       } catch {
         staged.push(p);
@@ -1821,10 +1868,7 @@ export class AgentRunner implements MenuHost {
     }
   }
 
-  private readTodos(): TodoItem[] {
-    const agent = this.agent;
-    if (agent === undefined) return [];
-    const events = agent.session.snapshotEvents();
+  private static readTodos(events: readonly SessionEvent[]): TodoItem[] {
     for (let i = events.length - 1; i >= 0; i--) {
       const event = events[i];
       if (event.type === "todo/write") return [...event.data.todos];
@@ -1832,9 +1876,12 @@ export class AgentRunner implements MenuHost {
     return [];
   }
 
-  private touchBinding(msg: InboundMessage): void {    const binding = this.bindings.get(this.channel, this.chatKey);
+  private touchBinding(msg: InboundMessage): void {
+    const binding = this.bindings.get(this.channel, this.chatKey);
     if (binding === undefined) return;
-    this.bindings.put({ ...binding, ownerKey: msg.senderKey, lastActiveAt: Date.now() });
+    const next = { ...binding, ownerKey: msg.senderKey, lastActiveAt: Date.now() };
+    if (typeof this.bindings.update === "function") this.bindings.update(this.channel, this.chatKey, current => current ? { ...current, ownerKey: msg.senderKey, lastActiveAt: next.lastActiveAt } : next);
+    else this.bindings.put(next);
   }
 
   private async sendSummary(msg: InboundMessage, outcome: TurnOutcome): Promise<void> {
@@ -2187,34 +2234,23 @@ export class AgentRunner implements MenuHost {
       await this.adapter.sendText(target, this.t.sendUsage);
       return;
     }
-    const path = isAbsolute(pathArg) ? pathArg : join(this.workDir, pathArg);
-    let size: number;
-    try {
-      if (!existsSync(path)) {
-        await this.adapter.sendText(target, this.t.sendNotFound(path));
-        return;
-      }
-      const stat = statSync(path);
-      if (stat.isDirectory()) {
-        await this.adapter.sendText(target, this.t.sendIsDir(path));
-        return;
-      }
-      size = stat.size;
-    } catch {
-      await this.adapter.sendText(target, this.t.sendNotFound(path));
-      return;
-    }
-    if (size > 20 * 1024 * 1024) {
-      await this.adapter.sendText(target, this.t.sendTooLarge(path));
+    const workspaces = [...(this.config.workspaces ?? []), ...this.listWorkspaces().map(w => w.path)];
+    const file = await readOutboundFile(pathArg, this.workDir, workspaces);
+    if ("error" in file) {
+      const message = file.error === "outside" ? this.t.sendOutside(file.path)
+        : file.error === "directory" ? this.t.sendIsDir(file.path)
+        : file.error === "too-large" ? this.t.sendTooLarge(file.path) : this.t.sendNotFound(file.path);
+      await this.adapter.sendText(target, message);
       return;
     }
     if (this.adapter.sendFile === undefined) {
-      await this.adapter.sendText(target, `${this.t.sendUnsupported}\n${path}`);
+      // Network-disabled adapters still show the canonical path.
+      await this.adapter.sendText(target, `${this.t.sendUnsupported}\n${file.path}`);
       return;
     }
     try {
-      await this.adapter.sendFile(target, path);
-      await this.adapter.sendText(target, this.t.sendSent(path));
+      await this.adapter.sendFile(target, file.data, { filename: file.filename });
+      await this.adapter.sendText(target, this.t.sendSent(file.path));
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       await this.adapter.sendText(target, this.t.sendFailed(truncate(detail)));
@@ -2295,14 +2331,23 @@ export class AgentRunner implements MenuHost {
     this.log(`connect: auto-created Web mirror for session ${sessionId}`);
   }
 
+  /** Rebind only if a slow teardown did not race a newer owner/session/settings. */
+  private bindingStillAt(binding: ChatBinding | undefined): boolean {
+    const latest = this.bindings.get(this.channel, this.chatKey);
+    return latest === binding || (binding !== undefined && latest !== undefined
+      && latest.ownerKey === binding.ownerKey && latest.sessionId === binding.sessionId);
+  }
+
   async newChat(msg: InboundMessage): Promise<void> {
+    const initial = this.bindings.get(this.channel, this.chatKey);
     await this.disposeAgent();
-    const binding = this.bindings.get(this.channel, this.chatKey);
-    if (binding !== undefined) {
-      // A new chat gets a brand-new session; the previous mirror points at the
-      // abandoned session and must be cleared so the next session re-mirrors.
+    // Check the actual replacement, not the snapshot captured before teardown.
+    const latest = this.bindings.get(this.channel, this.chatKey);
+    if (initial !== undefined && (latest !== initial || (latest.createdAt !== initial.createdAt
+      || latest.sessionId !== initial.sessionId || latest.ownerKey !== initial.ownerKey))) return;
+    if (latest !== undefined && latest.createdAt === initial?.createdAt) {
       this.bindings.put({
-        ...binding,
+        ...latest,
         sessionId: "",
         webMirrorSessionId: undefined,
         lockOwner: undefined,
@@ -2318,30 +2363,35 @@ export class AgentRunner implements MenuHost {
     const binding = this.bindings.get(this.channel, this.chatKey);
     const current = binding?.sessionId;
     await this.disposeAgent();
-    if (binding !== undefined && current !== undefined && current !== "") {
-      const sessions = binding.sessions.filter((s) => s.sessionId !== current);
-      this.bindings.put({
-        ...binding,
-        sessionId: "",
-        sessions,
-        webMirrorSessionId: undefined,
-        lockOwner: undefined,
-        lockAcquiredAt: undefined,
-        queuedMessages: [],
-        ownerKey: msg.senderKey,
-        lastActiveAt: Date.now(),
-      });
-    }
+    const latest = this.bindings.get(this.channel, this.chatKey);
+    if (latest === undefined || current === undefined || current === "") return;
+    if (!this.bindingStillAt(binding)) return;
+    const sessions = latest.sessions.filter((s) => s.sessionId !== current);
+    this.bindings.put({
+      ...latest,
+      sessionId: "",
+      sessions,
+      webMirrorSessionId: undefined,
+      lockOwner: undefined,
+      lockAcquiredAt: undefined,
+      queuedMessages: [],
+      ownerKey: msg.senderKey,
+      lastActiveAt: Date.now(),
+    });
   }
 
   async switchTo(sessionId: string, ownerKey: string): Promise<void> {
     const binding = this.bindings.get(this.channel, this.chatKey);
     if (binding === undefined) return;
-    const sessions = binding.sessions.map((s) => (s.sessionId === sessionId ? { ...s, lastActiveAt: Date.now() } : s));
+    await this.disposeAgent();
+    const latest = this.bindings.get(this.channel, this.chatKey);
+    if (!this.bindingStillAt(binding)) return;
+    if (latest === undefined) return;
+    const sessions = latest.sessions.map((s) => (s.sessionId === sessionId ? { ...s, lastActiveAt: Date.now() } : s));
     // The mirror follows the active session: clear the stale mapping and let
     // `autoCreateWebMirror` re-create it for the newly selected session.
     this.bindings.put({
-      ...binding,
+      ...latest,
       sessionId,
       sessions,
       webMirrorSessionId: undefined,
@@ -2351,7 +2401,6 @@ export class AgentRunner implements MenuHost {
       ownerKey,
       lastActiveAt: Date.now(),
     });
-    await this.disposeAgent();
   }
 
   listWorkspaces(): { path: string; title: string }[] {
@@ -2422,7 +2471,7 @@ export class AgentRunner implements MenuHost {
     }
 
     // Last turn completion info
-    const lastTurn = this.getLastTurnInfo(agent);
+    const lastTurn = this.getLastTurnInfo(await agent.session.readEvents());
     if (lastTurn !== undefined) {
       lines.push(this.t.lastTurnReason(this.reasonLabel(lastTurn.reason)));
       lines.push(this.t.lastTurnTime(lastTurn.completedAt));
@@ -2446,8 +2495,7 @@ export class AgentRunner implements MenuHost {
   }
 
   /** Extract the most recent turn's completion info from session events. */
-  private getLastTurnInfo(agent: Agent): { reason: TurnReason; completedAt: string } | undefined {
-    const events = agent.session.snapshotEvents();
+  private getLastTurnInfo(events: readonly SessionEvent[]): { reason: TurnReason; completedAt: string } | undefined {
     for (let i = events.length - 1; i >= 0; i--) {
       const event = events[i];
       if (event.type === "turn/end") {
@@ -2471,7 +2519,8 @@ export class AgentRunner implements MenuHost {
   }
 
   async showTasks(target: OutboundTarget): Promise<void> {
-    const todos = this.readTodos();
+    const agent = this.agent;
+    const todos = agent === undefined ? [] : AgentRunner.readTodos(await agent.session.readEvents());
     if (todos.length === 0) {
       await this.adapter.sendText(target, this.t.noTodos);
       return;
@@ -2777,6 +2826,13 @@ export class AgentRunner implements MenuHost {
    */
   private async maybeAutoCompact(agent: Agent, msg: InboundMessage): Promise<void> {
     if (!this.autoCompact) return;
+    // Never infer an agent's context pressure from another session's usage.
+    if (this.lastContextAgentId !== agent.id) {
+      this.lastContextSize = undefined;
+      this.lastContextWindow = undefined;
+      this.lastContextAgentId = agent.id;
+      return;
+    }
     const size = this.lastContextSize;
     const window = this.lastContextWindow;
     // No measurement, no decision: a threshold test against an unknown window
@@ -2810,7 +2866,9 @@ export class AgentRunner implements MenuHost {
    * Run DSH's compaction service against an idle agent.
    * @returns `compacted`, `nothing` (nothing to compact), or `unavailable`.
    */
-  private async runCompaction(agent: Agent): Promise<"compacted" | "nothing" | "unavailable"> {
+  private activeCompaction?: AbortController;
+
+  private async runCompaction(agent: Agent, signal?: AbortSignal): Promise<"compacted" | "nothing" | "unavailable"> {
     const presets = this.ctx.get("agentPresets") as
       | {
           serviceFor?: (
@@ -2821,7 +2879,8 @@ export class AgentRunner implements MenuHost {
       | undefined;
     const compaction = presets?.serviceFor?.(agent, "compaction");
     if (compaction?.compactNow === undefined) return "unavailable";
-    const result = await compaction.compactNow(agent, new AbortController().signal);
+    const result = await compaction.compactNow(agent, signal ?? new AbortController().signal);
+    if (signal?.aborted) return "nothing";
     return result === null ? "nothing" : "compacted";
   }
 
@@ -2859,6 +2918,7 @@ export class AgentRunner implements MenuHost {
   private lastContextSize?: number;
   /** Latest observed context window, kept across turns so auto-compaction has a measurement. */
   private lastContextWindow?: number;
+  private lastContextAgentId?: string;
 
   async compact(target: OutboundTarget): Promise<void> {
     const agent = this.agent;
@@ -2866,29 +2926,40 @@ export class AgentRunner implements MenuHost {
       await this.adapter.sendText(target, this.t.noActiveSessionCompact);
       return;
     }
-    if (agent.status !== "idle") {
+    if (agent.status !== "idle" || this.activeCompaction !== undefined) {
       await this.adapter.sendText(target, this.t.sessionRunning);
       return;
     }
+    const controller = new AbortController();
+    this.activeCompaction = controller;
+    let sentFinal = false;
     try {
       // Compaction can take a while — tell the user it started, then report the outcome.
       await this.adapter.sendText(target, this.t.compactStarted);
+      if (this.disposed || controller.signal.aborted || this.agent !== agent) return;
       // Shares the service lookup with auto-compaction, so the manual and
       // automatic paths can never disagree about whether compaction exists.
-      const outcome = await this.runCompaction(agent);
+      const outcome = await this.runCompaction(agent, controller.signal);
+      if (this.disposed || controller.signal.aborted || this.agent !== agent) return;
       if (outcome === "unavailable") {
+        sentFinal = true;
         await this.adapter.sendText(target, this.t.compactionUnavailable);
       } else if (outcome === "nothing") {
+        sentFinal = true;
         await this.adapter.sendText(target, this.t.nothingToCompact);
       } else {
         // The measurement describes the pre-compaction session; drop it so the
         // next stats card does not report a window that was just freed.
-        this.lastContextSize = undefined;
+        if (this.lastContextAgentId === agent.id) this.lastContextSize = undefined;
+        sentFinal = true;
         await this.adapter.sendText(target, this.t.compactDone);
       }
     } catch (error) {
+      if (this.disposed || controller.signal.aborted || this.agent !== agent) return;
       const msg = error instanceof Error ? error.message : String(error);
-      await this.adapter.sendText(target, this.t.compactFailed(truncate(msg)));
+      if (!sentFinal) await this.adapter.sendText(target, this.t.compactFailed(truncate(msg)));
+    } finally {
+      if (this.activeCompaction === controller) this.activeCompaction = undefined;
     }
   }
 
@@ -2906,7 +2977,7 @@ export class AgentRunner implements MenuHost {
       await this.adapter.sendText(target, this.t.historySessions(sessions.length, lines.join("\n")));
       return;
     }
-    const events = agent.session.snapshotEvents();
+    const events = await agent.session.readEvents();
     const rows: string[] = [];
     for (let i = events.length - 1; i >= 0 && rows.length < limit; i--) {
       const e = events[i];
@@ -2965,7 +3036,8 @@ export class AgentRunner implements MenuHost {
   async showSchedule(target: OutboundTarget): Promise<void> {
     // Agent-level reminders (session `schedule` tool) + persistent chat-level
     // reminders (`/remind`), merged into one list.
-    const agentReminders = this.agent === undefined ? [] : foldReminders(this.agent.session.snapshotEvents());
+    const agent = this.agent;
+    const agentReminders = agent === undefined ? [] : foldReminders(await agent.session.readEvents());
     const persisted = this.reminders?.listFor(this.channel, this.chatKey) ?? [];
     const now = Date.now();
     const locale = this.language === "en" ? "en-US" : "zh-CN";
@@ -3149,7 +3221,7 @@ export class AgentRunner implements MenuHost {
     }
 
     try {
-      const markdown = this.generateMarkdown(agent);
+      const markdown = this.generateMarkdown(agent, await agent.session.readEvents());
       const fileName = `conversation-${agent.id}-${Date.now()}.md`;
       const filePath = join(this.workDir, fileName);
       
@@ -3166,8 +3238,7 @@ export class AgentRunner implements MenuHost {
   /**
    * Generate Markdown representation of the conversation history.
    */
-  private generateMarkdown(agent: Agent): string {
-    const events = agent.session.snapshotEvents();
+  private generateMarkdown(agent: Agent, events: readonly SessionEvent[]): string {
     const lines: string[] = [];
     
     // Header

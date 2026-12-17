@@ -726,19 +726,30 @@ test("feishu keeps the in-place update when the read-back confirms it landed", a
 test("feishu cardAction on a stale card tells the user instead of swallowing the tap", async (t) => {
   const { adapter, fake } = await startedAdapter();
   t.after(() => adapter.stop());
+  // A callback is acted on only for a chat this adapter has served. Establish
+  // that known chat with a real prompt, resolve it, then test a stale card.
+  const previous = adapter.promptChoice(
+    { chatKey: "oc_chat", chatType: "p2p" },
+    { title: "Earlier", options: [{ id: "a", label: "A" }] },
+  );
+  await waitFor(() => adapter["pendingChoices"].size === 1, "prompt registration");
+  const earlierCard = fake.sends[0];
+  fake.handlers.cardAction({ messageId: earlierCard.messageId, chatId: "oc_chat", operator: { openId: "ou_sender" }, action: { tag: "button", value: { choice: "a" } } });
+  await previous;
+  const before = fake.sends.length;
   const tap = () => fake.handlers.cardAction({ messageId: "om_unknown", chatId: "oc_chat", action: { tag: "button", value: { choice: "a" } } });
   tap();
   await tick();
-  assert.equal(fake.sends.length, 1);
-  assert.equal(fake.sends[0].chatId, "oc_chat");
+  assert.equal(fake.sends.length, before + 1);
+  assert.equal(fake.sends[before].chatId, "oc_chat");
   // An expired/already-handled card must answer with a notice — silence is what
   // makes users re-tap a dead button for a minute.
-  assert.equal(fake.sends[0].payload.text, feishuMessages("zh").actionStale);
-  assert.deepEqual(fake.sends[0].opts, {}); // a fresh message, not a reply
+  assert.equal(fake.sends[before].payload.text, feishuMessages("zh").actionStale);
+  assert.deepEqual(fake.sends[before].opts, {}); // a fresh message, not a reply
   // Deduped once per card for 30s so a frustrated user cannot spam the chat.
   tap();
   await tick();
-  assert.equal(fake.sends.length, 1);
+  assert.equal(fake.sends.length, before + 1);
 });
 
 test("feishu swallows a tap that lands while the card is being redrawn", async (t) => {
@@ -764,7 +775,10 @@ test("feishu swallows a tap that lands while the card is being redrawn", async (
   tap();
   await tick();
   assert.equal(fake.sends.length, 1, "no stale notice inside the redraw window");
+
 });
+
+
 
 test("feishu closeMenu swallows a tap that lands during the closing redraw", async (t) => {
   // Reported bug: after answering the last question the card was replaced by a
@@ -1025,8 +1039,10 @@ test("feishu re-binding a card cancels its absorption window", async (t) => {
     { title: "Two", options: [{ id: "b", label: "B" }] },
     card.messageId,
   );
-  assert.equal(adapter["absorbingChoices"].has(card.messageId), false);
-  fake.handlers.cardAction({ messageId: card.messageId, chatId: "oc_chat", action: { tag: "button", value: { choice: "b" } } });
+  // The updated card is verified before the old absorber is cleared and the
+  // new listener takes over; a tap during that in-flight redraw stays absorbed.
+  await waitFor(() => adapter["absorbingChoices"].has(card.messageId) === false, "new prompt binding");
+  fake.handlers.cardAction({ messageId: card.messageId, chatId: "oc_chat", operator: { openId: "ou_sender" }, action: { tag: "button", value: { choice: "b" } } });
   assert.deepEqual(await second, { choice: "b", messageId: card.messageId });
 });
 
@@ -1103,15 +1119,15 @@ test("feishu sendCard renders atUsers as mentions and omits them when empty", as
 test("feishu sendFile sends images inline and everything else as an attachment", async (t) => {
   const { adapter, fake } = await startedAdapter();
   t.after(() => adapter.stop());
-  await adapter.sendFile({ chatKey: "oc_chat", chatType: "p2p" }, join(tmpdir(), "shot.png"));
-  // Images render inline; the SDK uploads the local path itself.
-  assert.deepEqual(fake.sends[0].payload, { image: { source: join(tmpdir(), "shot.png") } });
-  await adapter.sendFile({ chatKey: "oc_chat", chatType: "p2p" }, join(tmpdir(), "report.pdf"));
+  await adapter.sendFile({ chatKey: "oc_chat", chatType: "p2p" }, Buffer.from("png"), { filename: "shot.png" });
+  // Images render inline; the bytes were read from the verified host handle.
+  assert.deepEqual(fake.sends[0].payload, { image: { source: Buffer.from("png") } });
+  await adapter.sendFile({ chatKey: "oc_chat", chatType: "p2p" }, Buffer.from("pdf"), { filename: "report.pdf" });
   // Everything else is an attachment labelled with the file's basename.
-  assert.deepEqual(fake.sends[1].payload, { file: { source: join(tmpdir(), "report.pdf"), fileName: "report.pdf" } });
+  assert.deepEqual(fake.sends[1].payload, { file: { source: Buffer.from("pdf"), fileName: "report.pdf" } });
   // An explicit filename wins, so a temp path like 3f9a-1b.dat still shows a
   // readable name to the user.
-  await adapter.sendFile({ chatKey: "oc_chat", chatType: "p2p" }, join(tmpdir(), "report.pdf"), { filename: "月度报告.pdf" });
+  await adapter.sendFile({ chatKey: "oc_chat", chatType: "p2p" }, Buffer.from("pdf"), { filename: "月度报告.pdf" });
   assert.equal(fake.sends[2].payload.file.fileName, "月度报告.pdf");
 });
 
@@ -1181,6 +1197,27 @@ test("feishu promptChoice expires the card, leaving the revive open", async (t) 
   await new Promise((resolve) => { setImmediate(resolve); });
   assert.equal(settled, false, "expiry must leave the prompt open for the revive button");
   assert.equal(adapter["pendingRevives"].size, 1, "and register the revive handler for the card");
+});
+
+
+
+test("Feishu card taps accept only the original user, not a colleague or a recycled prompt", async (t) => {
+  const { adapter, fake } = await startedAdapter();
+  t.after(() => adapter.stop());
+  const target = { chatKey: "oc_chat", chatType: "p2p" };
+  const prompt = { title: "Approve", options: [{ id: "approval:allow", label: "Allow" }, { id: "approval:reject", label: "Deny" }] };
+  const denied = adapter.promptChoice(target, prompt, undefined, undefined, undefined, { id: "first", senderKey: "ou_sender" });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(adapter["pendingChoices"].size, 1);
+  const card = fake.sends.at(-1);
+  const tap = (choice, openId = "ou_sender") => fake.handlers.cardAction({ chatId: "oc_chat", messageId: card.messageId, ...(openId === null ? {} : { operator: { openId } }), action: { tag: "button", value: { choice } } });
+  tap("approval:allow", "ou_other");
+  assert.equal(adapter["pendingChoices"].size, 1, "another colleague cannot retire the prompt");
+  tap("approval:allow", null);
+  assert.equal(adapter["pendingChoices"].size, 1, "an operator-less event cannot retire the prompt");
+  tap("approval:reject");
+  assert.equal((await denied).choice, "approval:reject");
+  assert.equal(adapter["pendingChoices"].size, 0, "the accepted answer retires the scoped menu");
 });
 
 test("feishu reject/error handlers log compact reasons without echoing content", async (t) => {

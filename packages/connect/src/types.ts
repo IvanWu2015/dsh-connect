@@ -46,6 +46,9 @@ export interface InboundMessage {
 export interface OutboundTarget {
   readonly chatKey: string;
   readonly chatType: ChatType;
+  /** Sender of the message being answered. Adapters may inherit this for a
+   * legacy ownerless prompt, but never for an unrelated group participant. */
+  readonly senderKey?: string;
   readonly replyRef?: string;
   /** Channel-specific user ids to @-mention on delivery (groups only; best-effort). */
   readonly atUsers?: readonly string[];
@@ -78,6 +81,9 @@ export type ChoiceRender = "buttons" | "dropdown" | "auto";
 /** An interactive single-choice prompt rendered by the channel as buttons. */
 export interface ChoicePrompt {
   readonly title: string;
+  /** Operator admitted to respond. Legacy unowned prompts are not broadened
+   * into an owned approval when presented in a group. */
+  readonly ownerKey?: string;
   readonly description?: string;
   readonly options: readonly ChoiceOption[];
   /** Optional named groups — channels render these as separated sections. */
@@ -104,6 +110,18 @@ export interface ChoicePrompt {
    * this; it then keeps repainting, which is the previous behaviour rather than a regression.
    */
   readonly quiet?: boolean;
+  /** An explicit tap scope means the card must not accept an operator-less event. */
+  readonly ownerScoped?: boolean;
+}
+
+/** Caller-created prompt scope. Wire callback data never chooses the scope. */
+export interface ChoiceContext {
+  readonly id?: string;
+  readonly senderKey?: string;
+  /** Opaque server-side rotation for generated buttons. */
+  readonly generation?: number;
+  readonly onPresented?: (messageId: string) => void;
+  readonly onResolved?: (choice: string | undefined) => void;
 }
 
 /** Result of an interactive choice: the picked option and the card's message id. */
@@ -209,11 +227,11 @@ export interface ChannelAdapter {
    */
   updateCard?(messageId: string, card: SummaryCard): Promise<void>;
   /**
-   * Deliver a local file (image / document / audio / video) to the chat.
+   * Deliver file contents (image / document / audio / video) to the chat.
    * Optional: channels without file support omit it, and the runner falls
-   * back to sending the file's path as text.
+   * back to sending the file's canonical path as text.
    */
-  sendFile?(target: OutboundTarget, filePath: string, options?: { filename?: string }): Promise<void>;
+  sendFile?(target: OutboundTarget, data: Buffer, options?: { filename?: string }): Promise<void>;
   /**
    * Stream `chunks` into one progressively-updated reply. Resolves when the
    * producer is exhausted (`chunks` ends) and the adapter has finalized it.
@@ -244,6 +262,7 @@ export interface ChannelAdapter {
     updateMessageId?: string,
     signal?: AbortSignal,
     onPresented?: (messageId: string) => void,
+    context?: ChoiceContext,
   ): Promise<ChoiceResult>;
   /** Replace a menu card with a completion notice (closes the interaction). */
   closeMenu(messageId: string, summary: string): Promise<void>;

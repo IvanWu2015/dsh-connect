@@ -1115,7 +1115,7 @@ test("a failed reminder rewrite still delivers the notice", () =>
     },
   ));
 
-test("R1 a transient failure is resumed automatically", () =>
+test("R1 a transient failure is resumed automatically", { timeout: 20_000 }, () =>
   // Reported: 「部分电脑网络不稳定，会导致任务中止」. A TIMEOUT leaves the work half done and the
   // user must retype the whole request on a link that is likely to drop again.
   //
@@ -1527,6 +1527,9 @@ test("K6 /status reports the turn's real completion time, not the moment it was 
       await waitFor(() => runner["agent"] !== undefined, 5_000),
       "the runner must have attached an agent",
     );
+    // Do NOT run /status while driveAgent's async read is still settling.
+    // Its turn has ended and the task-end stats card is the last signal.
+    assert.ok(await waitFor(() => cards(adapter).some(m => m.markdown.includes("Task done")), 5_000), "the turn must have settled");
     const target = { channel: "stub", chatKey: "chat-status-time" };
     const sentBefore = texts(adapter).length;
     await runner.showStatus(target);

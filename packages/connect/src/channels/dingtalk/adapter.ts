@@ -17,7 +17,6 @@
  */
 import type {
   ChannelAdapter,
-  ChoiceOption,
   ChoicePrompt,
   ChoiceResult,
   InboundMessage,
@@ -26,6 +25,8 @@ import type {
 } from "../../types.js";
 import type { Language } from "../../i18n.js";
 import { DingtalkStreamClient } from "./stream.js";
+import { DingtalkChoices, type PendingMenu } from "./choice.js";
+import { SenderContext } from "./sender.js";
 import {
   buildMarkdownReplyBody,
   buildTextReplyBody,
@@ -43,17 +44,10 @@ export interface DingtalkStreamAdapterConfig {
   /** Group messages must @-mention the bot (default true). */
   requireMention?: boolean;
   language?: Language;
+  isChatAllowed?: (channel: string, chatKey: string, senderKey: string) => boolean;
 }
 
 const CHOICE_TIMEOUT_MS = 60_000;
-
-/** One pending text-menu answer, keyed by the opaque menu message id. */
-interface PendingMenu {
-  conversationId: string;
-  options: readonly ChoiceOption[];
-  timer: NodeJS.Timeout;
-  resolve: (choice: string | undefined) => void;
-}
 
 /**
  * Bidirectional DingTalk adapter (stream mode). Deliberately text-forward:
@@ -64,12 +58,18 @@ export class DingtalkStreamAdapter implements ChannelAdapter {
   private readonly client: DingtalkStreamClient;
   private readonly t: DingtalkMessages;
   private readonly requireMention: boolean;
+  private readonly isChatAllowed?: (channel: string, chatKey: string, senderKey: string) => boolean;
   private handler?: (msg: InboundMessage) => void | Promise<void>;
-  private readonly pendingMenus = new Map<string, PendingMenu>();
+  private readonly senders: SenderContext;
+  private readonly menus: DingtalkChoices;
+  private get pendingMenus(): ReadonlyMap<string, unknown> { return this.menus.pending; }
 
   constructor(config: DingtalkStreamAdapterConfig, logger?: { warn?: (...args: unknown[]) => void }) {
     this.requireMention = config.requireMention ?? true;
+    this.isChatAllowed = config.isChatAllowed;
     this.t = dingtalkMessages(config.language ?? "zh");
+    this.senders = new SenderContext();
+    this.menus = new DingtalkChoices(CHOICE_TIMEOUT_MS);
     this.client = new DingtalkStreamClient({
       clientId: config.clientId,
       clientSecret: config.clientSecret,
@@ -86,6 +86,7 @@ export class DingtalkStreamAdapter implements ChannelAdapter {
   }
 
   async stop(): Promise<void> {
+    this.menus.close();
     this.client.close();
   }
 
@@ -98,28 +99,9 @@ export class DingtalkStreamAdapter implements ChannelAdapter {
     if (this.requireMention && raw.conversationType === "2" && !isAtMentioned(raw)) return;
     const msg = normalizeBotMessage(raw);
     if (msg === undefined) return;
-    if (this.tryResolveMenu(msg.chatKey, msg.text)) return;
-    await this.handler?.(msg);
-  }
-
-  /**
-   * A pending text menu is answered when the user replies with a number.
-   * Returns true when the message was consumed as a menu answer.
-   */
-  private tryResolveMenu(conversationId: string, text: string): boolean {
-    if (this.pendingMenus.size === 0) return false;
-    const index = Number(text.trim());
-    if (!Number.isFinite(index)) return false;
-    for (const [messageId, pending] of this.pendingMenus) {
-      if (pending.conversationId !== conversationId) continue;
-      const option = pending.options[index - 1];
-      if (option === undefined) return false;
-      clearTimeout(pending.timer);
-      this.pendingMenus.delete(messageId);
-      pending.resolve(option.id);
-      return true;
-    }
-    return false;
+    if (this.isChatAllowed !== undefined && !this.isChatAllowed("dingtalk", msg.chatKey, msg.senderKey)) return;
+    if (this.menus.resolve(msg.chatKey, msg.senderKey, msg.text)) return;
+    await this.senders.run(msg.senderKey, async () => { await this.handler?.(msg); });
   }
 
   async sendText(target: OutboundTarget, text: string): Promise<void> {
@@ -143,37 +125,18 @@ export class DingtalkStreamAdapter implements ChannelAdapter {
     target: OutboundTarget,
     prompt: ChoicePrompt,
     _updateMessageId?: string,
-    _signal?: AbortSignal,
+    signal?: AbortSignal,
     onPresented?: (messageId: string) => void,
   ): Promise<ChoiceResult> {
+    const owner = this.senders.current();
+    if (signal?.aborted) return { choice: undefined, messageId: "" };
     const lines = [prompt.title, ""];
     prompt.options.forEach((option, i) => lines.push(`${i + 1}. ${option.label}`));
     if (prompt.footer !== undefined) lines.push("", prompt.footer);
     const text = lines.join("\n");
-    if (target.replyRef !== undefined) {
-      await this.client.sendReply(target.replyRef, buildTextReplyBody(target.replyRef, text));
-    }
-    const messageId = `${target.chatKey}:${Date.now()}`;
-    // Report the id while the choice is still pending: a typed answer settles the
-    // question without this promise resolving, and the menu still has to be closed.
-    onPresented?.(messageId);
-    const result = await new Promise<ChoiceResult>((resolve) => {
-      const timer = setTimeout(() => {
-        this.pendingMenus.delete(messageId);
-        resolve({ choice: undefined, messageId });
-      }, CHOICE_TIMEOUT_MS);
-      this.pendingMenus.set(messageId, {
-        conversationId: target.chatKey,
-        options: [...prompt.options],
-        timer,
-        resolve: (choice) => {
-          this.pendingMenus.delete(messageId);
-          clearTimeout(timer);
-          resolve({ choice, messageId });
-        },
-      });
-    });
-    return result;
+    return this.menus.prompt(owner, target.chatKey, prompt.options, signal !== undefined ? signal : undefined, async () => {
+      if (target.replyRef !== undefined) await this.client.sendReply(target.replyRef, buildTextReplyBody(target.replyRef, text));
+    }, onPresented, this.isChatAllowed);
   }
 
   async closeMenu(_messageId: string, _summary: string): Promise<void> {
