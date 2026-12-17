@@ -17,10 +17,18 @@ test("target SDK registers the plugin and completes a bridge turn", { timeout: 3
     return;
   }
   const sdk = await makeSdkRuntime();
+  const previousCwd = process.cwd();
+  // ConnectService deliberately lets a dsh.shared.config.json in the current
+  // directory override workDir/stateDir. This repository's checked-in shared
+  // config names the maintainer's Windows workspace, so running from the repo
+  // root on Linux made the SDK reject that drive path as non-absolute. Isolate
+  // this live-host test in its temporary directory just like the real host.
+  process.chdir(sdk.workDir);
   const stateDir = mkdtempSync(join(tmpdir(), "connect-sdk-state-"));
   const adapter = recordingAdapter("target");
   const app = { channel: "target", chatKey: "compat", chatType: "p2p", senderKey: "user" };
   t.after(async () => {
+    process.chdir(previousCwd);
     for (const runner of sdk.root.get("connect")?.["runners"]?.values() ?? []) await runner.dispose();
     await sdk.teardown();
     sdk.cleanup();
