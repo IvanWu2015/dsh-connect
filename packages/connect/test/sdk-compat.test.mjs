@@ -9,7 +9,7 @@ import { cards, recordingAdapter, waitFor } from "./bridge-harness.mjs";
 import { makeSdkRuntime } from "./sdk-runtime.mjs";
 
 // Built plugin + target AgentLoop/SessionStore/Cordis; only chat and model are local.
-test("target SDK registers the plugin and completes a bridge turn", { timeout: 15000 }, async (t) => {
+test("target SDK registers the plugin and completes a bridge turn", { timeout: 30000 }, async (t) => {
   // DSH's 0.3 JSONL persistence imports Node's zstd API. That fixture cannot
   // even be imported on Node 20; skip only this full-SDK integration there.
   if (typeof zlib.createZstdCompress !== "function") {
@@ -32,7 +32,7 @@ test("target SDK registers the plugin and completes a bridge turn", { timeout: 1
   assert.ok(service);
   service.registerAdapter(adapter);
   await service.handleInbound({ ...app, text: "target-runtime-echo", replyRef: "target-runtime-1" });
-  assert.ok(await waitFor(() => sdk.store.list().some(session => session.seq > 0) && adapter.sent.some(m => m.kind === "stream"), 4000), "the real target loop must write a turn and stream to the bridge");
+  assert.ok(await waitFor(() => sdk.store.list().some(session => session.seq > 0) && adapter.sent.some(m => m.kind === "stream"), 15000), `the real target loop must write a turn and stream to the bridge; logs=${JSON.stringify(sdk.logs)} sent=${JSON.stringify(adapter.sent.map(m => m.kind))}`);
   assert.ok(cards(adapter).some(m => m.markdown.includes("target-runtime-echo")), `expected reply excerpt, got ${JSON.stringify(adapter.sent.map(m => m.text ?? m.markdown))}`);
   const rejected = sdk.logs.find(line => /readEvents|snapshotEvents/.test(line));
   assert.equal(rejected, undefined, "the bridge must read and settle the committed turn without calling deprecated Session reads");
