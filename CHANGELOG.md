@@ -54,7 +54,11 @@ buttons, interrupted deliveries, and filesystem races.
   hand-copied subset. `node scripts/verify.mjs` rebuilt the package, then passed **820
   tests across 105 files: 819 passed, 1 skipped** (symlink creation is unavailable to this
   Windows account), **0 failed**; `SMOKE OK` and `E2E OK` passed, including the live-host
-  leg against a temporary profile and local mock services.
+  leg against a temporary profile and local mock services. On Node.js 20 the full-SDK
+  integration test is explicitly skipped because DSH's persisted-session fixture imports
+  Node's zstd API (available from Node.js 22.15); the other 819 tests still run there.
+- **POSIX binding paths** whose parent component is a regular file now report an unwritable
+  destination like Windows does, instead of misclassifying it as corrupt persisted state.
 - On 2026-12-17 the rebuilt desktop-host plugin was restarted and a real Feishu message
   received a normal reply, as reported by the operator. Telegram, DingTalk and Feishu
   network traffic in the automated live-host leg used only local fake services; no real

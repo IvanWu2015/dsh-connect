@@ -6,7 +6,6 @@ import { LlmAdapter, LlmRuntime } from "@deepseek-ai/dsh-llm";
 import { PersistedSessionDataService } from "@deepseek-ai/dsh-session-data-persisted";
 import { SessionStore } from "@deepseek-ai/dsh-session-store";
 import { Session } from "@deepseek-ai/dsh-session-store";
-import * as JsonlPersistence from "@deepseek-ai/dsh-session-persistence-jsonl";
 import { SessionProjectionRegistry } from "@deepseek-ai/dsh-session-projection";
 import { SystemPrompt } from "@deepseek-ai/dsh-system-prompt";
 import { ToolsService } from "@deepseek-ai/dsh-tools";
@@ -27,6 +26,11 @@ class EchoAdapter extends LlmAdapter {
 }
 
 export async function makeSdkRuntime() {
+  // Loaded only when the full SDK integration runs. Its JSONL persistence
+  // dependency imports Node's zstd API, which is absent on Node 20; leaving
+  // this static let merely importing this fixture crash the Node 20 test job
+  // before its feature check could skip that integration.
+  const JsonlPersistence = await import("@deepseek-ai/dsh-session-persistence-jsonl");
   const root = new Context();
   const workDir = mkdtempSync(join(tmpdir(), "connect-sdk-"));
   const logs = [];

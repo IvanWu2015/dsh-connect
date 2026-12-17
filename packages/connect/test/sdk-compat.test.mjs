@@ -3,12 +3,19 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import * as zlib from "node:zlib";
 import * as connect from "../lib/index.js";
 import { cards, recordingAdapter, waitFor } from "./bridge-harness.mjs";
 import { makeSdkRuntime } from "./sdk-runtime.mjs";
 
 // Built plugin + target AgentLoop/SessionStore/Cordis; only chat and model are local.
 test("target SDK registers the plugin and completes a bridge turn", { timeout: 15000 }, async (t) => {
+  // DSH's 0.3 JSONL persistence imports Node's zstd API. That fixture cannot
+  // even be imported on Node 20; skip only this full-SDK integration there.
+  if (typeof zlib.createZstdCompress !== "function") {
+    t.skip("DSH 0.3 persisted-session fixture requires Node.js zlib zstd support (Node >= 22.15)");
+    return;
+  }
   const sdk = await makeSdkRuntime();
   const stateDir = mkdtempSync(join(tmpdir(), "connect-sdk-state-"));
   const adapter = recordingAdapter("target");

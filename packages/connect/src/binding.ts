@@ -189,7 +189,13 @@ export class BindingStore {
   private load(): void {
     const loaded = readState(this.file, input => Array.isArray(input) && input.every(isRecord) ? input : undefined);
     if (loaded.error !== undefined) {
-      if ((loaded.error as NodeJS.ErrnoException).code !== "ENOENT") {
+      const code = (loaded.error as NodeJS.ErrnoException).code;
+      // ENOTDIR means a parent component is a file, so no state file exists to
+      // preserve here (Windows reports ENOENT for the same layout). Leave writes
+      // enabled so put() reports the unwritable destination and can recover once
+      // the path is repaired. Treating this as corruption on POSIX made the same
+      // filesystem state behave differently across platforms.
+      if (code !== "ENOENT" && code !== "ENOTDIR") {
         this.writeReady = false;
         this.logger?.warn?.(`connect: unreadable bindings at ${this.file}; keeping state immutable until recovered: ${String(loaded.error)}`);
       }
