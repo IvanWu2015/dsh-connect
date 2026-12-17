@@ -32,7 +32,15 @@ test("target SDK registers the plugin and completes a bridge turn", { timeout: 3
   assert.ok(service);
   service.registerAdapter(adapter);
   await service.handleInbound({ ...app, text: "target-runtime-echo", replyRef: "target-runtime-1" });
-  assert.ok(await waitFor(() => sdk.store.list().some(session => session.seq > 0) && adapter.sent.some(m => m.kind === "stream"), 15000), `the real target loop must write a turn and stream to the bridge; logs=${JSON.stringify(sdk.logs)} sent=${JSON.stringify(adapter.sent.map(m => m.kind))}`);
+  const completed = await waitFor(() => sdk.store.list().some(session => session.seq > 0) && adapter.sent.some(m => m.kind === "stream"), 15000);
+  if (!completed) {
+    const diagnostic = {
+      sessions: sdk.store.list().map(session => ({ seq: session.seq })),
+      sent: adapter.sent.map(m => ({ kind: m.kind, text: (m.text ?? m.markdown ?? "").slice(0, 500) })),
+      logs: sdk.logs,
+    };
+    assert.fail(`the real target loop must write a turn and stream to the bridge: ${JSON.stringify(diagnostic)}`);
+  }
   assert.ok(cards(adapter).some(m => m.markdown.includes("target-runtime-echo")), `expected reply excerpt, got ${JSON.stringify(adapter.sent.map(m => m.text ?? m.markdown))}`);
   const rejected = sdk.logs.find(line => /readEvents|snapshotEvents/.test(line));
   assert.equal(rejected, undefined, "the bridge must read and settle the committed turn without calling deprecated Session reads");
