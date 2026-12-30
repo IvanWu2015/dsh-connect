@@ -113,6 +113,8 @@ test("every field the pane edits comes back as a live reference", () => {
     workspaces: ["C:/tmp"],
     allowUsers: ["ou_probe"],
     allowChats: ["oc_probe"],
+    teamMode: true,
+    groupSessionMode: "per-user",
     agentPreset: "default",
     autoMirror: true,
     streamHeartbeatMs: 60000,

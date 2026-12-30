@@ -13,7 +13,7 @@ export { TelegramAdapter } from "./adapter.js";
 export type { TelegramConfig } from "./adapter.js";
 export { TelegramClient } from "./client.js";
 export type { TelegramClientConfig, TelegramMessage, TelegramUpdate } from "./client.js";
-export { markdownToTelegramHtml, escapeHtml, buildInlineKeyboard, encodeMessageRef, decodeMessageRef, isBotMentioned } from "./adapter.js";
+export { markdownToTelegramHtml, escapeHtml, buildInlineKeyboard, encodeMessageRef, decodeMessageRef, isBotMentioned, normalizeTelegramCommandText } from "./adapter.js";
 
 /** Plugin config; secrets may come from config or the TELEGRAM_BOT_TOKEN environment. */
 export const Config = z.object({
@@ -34,7 +34,7 @@ export const Config = z.object({
 
 interface ConnectLike {
   registerAdapter(adapter: unknown): void;
-  isChatAllowed?(channel: string, chatKey: string, senderKey: string): boolean;
+  isChatAllowed?(channel: string, chatKey: string, senderKey: string, text?: string): boolean;
   readonly config?: { readonly stateDir?: string };
 }
 

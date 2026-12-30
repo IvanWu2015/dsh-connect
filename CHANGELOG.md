@@ -2,6 +2,135 @@
 
 All notable changes to this project are documented following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.0.25] - 2026-12-30
+
+### Added
+
+- **Team mode (`teamMode`, opt-in, off by default).** Configured `allowUsers` become
+  owners. Owners and admins can create single-use, expiring, channel-scoped invite
+  codes with `/invite [minutes]` (owners can create admin invites with
+  `/invite-admin`); a new member redeems one with `/join <code>` in chat. `/members`
+  shows the roster and admins can inspect `/usage [days]`; owners alone may change
+  roles or kick members; `/quota <user> <tokens|off>` manages daily token limits.
+  Configured owners are never stored as dynamic members, so adding a member to
+  `allowUsers` removes a stale role/quota row and later removing that owner actually
+  revokes access. State persists atomically in `<stateDir>/team.json`; a failed write
+  is reported as memory-only and may later be committed by a subsequent successful
+  save unless the process exits first. With team mode on, an empty `allowUsers` no
+  longer means “allow everyone”: a channel needs a configured owner, and only invited
+  members are admitted. A member's `/join` passes the sender gate, but `allowChats`
+  still applies. Revoking or demoting an admin also withdraws unused invite codes they
+  issued. Channel-declared `allowUsers`/`allowChats` inherit an undeclared sibling key
+  from the top-level allowlists.
+- Team `/members` shows usage only to admins; ordinary members see the roster and
+  roles. Quotas apply to invited members (configured owners are exempt), and a
+  membership mutation whose state write fails includes the “not persisted” warning
+  instead of a clean success. Malformed `/invite`/`/usage`/`/quota` numbers are
+  rejected rather than becoming defaults or Infinity. Telegram group command forms
+  `@bot /invite` and `/invite@botusername`, and DingTalk group `@bot /invite`, normalize
+  to the same command; ordinary chat text keeps its mention.
+- **Per-user group sessions (`groupSessionMode: "per-user"`, opt-in, requires a
+  restart).** Each group sender gets an independent chat scope, DSH session,
+  binding and runner; replies still go to the same physical group. Feishu,
+  Telegram and DingTalk outbound paths strip the scope back to the real chat id.
+  The default `shared` preserves the previous behavior. In per-user mode, Feishu's
+  expired-card redraw only matches the sender who owns the pending prompt (including
+  refusing operator-less callbacks), and Telegram/DingTalk prompt ledgers, callbacks
+  and expiry are scoped per sender so concurrent members cannot cancel or answer each
+  other's prompts. Members can list/switch only sessions in their own chat scope;
+  team non-admins likewise cannot pick another chat's workspace session via `/chat`
+  or `/history`, and queued turns are rechecked after a kick. `/join` and other slash
+  commands never download attachments; DingTalk `@bot /cmd` and Telegram
+  `/cmd@bot` normalize consistently. Switching modes does not migrate old shared
+  history/reminders, as documented in the README. Channel-level allowlists now inherit
+  each undeclared key independently (channel allowChats cannot erase top-level
+  allowUsers, or vice versa), and Feishu cards recheck current membership on each tap.
+- **Connection check (`/doctor` and the settings pane's “Run check” button, RPC
+  `doctor.run`).** One builder drives both surfaces: enabled channels and their
+  runtime/transport state, default model, workspace and state-directory
+  writability, plus a team-mode owner check on the channels that need one.
+  Failures keep the raw reason; a channel with no transport probe is a warning
+  (“running, unverified”), while an enabled/active channel that failed to register an
+  adapter is a hard failure rather than green. A throwing probe is contained to its
+  channel. `/doctor` checks the chat runner's actual workDir; the default model naming
+  a provider absent from the live LLM registry fails; a missing state directory is only
+  `missing`/warning when its nearest existing ancestor is writable. A settings-pane
+  report is discarded if a later save or check made its in-flight request stale. It
+  sends no test messages.
+- **Daily token quota**: usage is recorded (only when team mode is enabled) per channel +
+  sender + local calendar day (input/output/cache tokens and turns). A daily limit is
+  enforced at turn boundaries: the turn that crosses the limit completes, the next one is
+  refused. `/usage` shows admins the whole channel and members only themselves. `/ps`
+  steering and `/compact` obey the limit; idle `/ps` runs as a normal accounted turn and
+  explicit compaction records its tokens without counting another user turn. Tokens
+  consumed by a turn whose delivery later throws are still reconciled, and configured
+  owners are exempt. Team admins can broadcast only inside their own channel; broadcasts
+  and per-user bindings are deduplicated by physical chat.
+- **DSH 0.4 `present` deliverables are delivered to chat.** The runner collects
+  `deliverables/presented` session events (live and again from the final turn
+  read, deduplicated by path), reads each declared file with the same symlink /
+  size / replacement checks as outbound files, and sends it through the channel's
+  `sendFile` with its optional description. **A model declaration is not user consent
+  to exfiltrate arbitrary host files:** automatic delivery is limited to the configured
+  work directory and workspaces; out-of-scope paths are refused with only a basename
+  notice, never uploaded or echoed in full. Channels without `sendFile` receive the
+  allowed path list; missing, oversized or failed sends get their own message.
+- **DSH 0.4 action cards are bridged to chat.** At the end of a turn the runner
+  diffs `actionCards.view(session).proposals` against the pre-turn snapshot and
+  offers only new cards. The raw `action-card` fence is hidden from the final
+  answer and filtered out of the live stream (including fences split across
+  chunks); an unclosed fence is left intact rather than eating the answer.
+  Built-in `enable_official_plugin` and `create_personalized_page` cards get one
+  safe primary action (enable/approve/create/retry/undo/restore/cancel as the
+  recorded phase allows) plus Not now, executed via the Host `actionCards.act`
+  service so its ownership, read-only and permission checks apply. In team mode only
+  owners/admins may execute these host-changing cards from chat; regular members get
+  an explanatory notice. A Feishu expired-card **revive** redraws the same prompt and
+  never becomes a dismiss; unknown choice values are ignored safely. The live filter
+  hides a closing fence at end-of-stream without a trailing newline and preserves every
+  byte outside removed card blocks. Unknown kinds or kinds needing full Web controls
+  show the title/brief and point to DSH Web. Prompts are detached from the turn drain
+  (a tap cannot block queued messages); accepted background work is reported as
+  continuing and is not followed up automatically in chat.
+
+### Verification
+
+- Final release gate on Windows: `node scripts/verify.mjs` rebuilt the client and passed
+  **873 tests across 111 files — 872 passed, 1 skipped, 0 failed** (the skipped test needs
+  Windows symlink creation unavailable to this account), then `SMOKE OK` and `E2E OK`
+  against an isolated live DSH `0.4.0-rc.1` host. No real Telegram/DingTalk account was
+  used; platform transport tests use local fakes/recorded fixtures as before. The real
+  Desktop host was running 0.4.0-rc.1 through this verification; this release does not
+  claim exhaustive byte-for-byte parity with every lost pre-1.0.24 change.
+
+### Documentation
+
+- Team mode, per-user group sessions, quota semantics and `/doctor` are documented
+  in both README pairs, the configuration reference and the quick starts. The READMEs
+  also state that switching groupSessionMode does not migrate old shared history or
+  reminders, and that automatic deliverables stay inside configured workspaces.
+
+### Compatibility
+
+- **DSH `0.4.0-rc.1` support.** Updated `engines.dsh` to `^0.4.0-rc.1`, the SDK
+  peer dependencies to `^0.4.0-rc.1` and Cordis to `^4.3.0`, and refreshed the
+  dev SDK to `0.4.0-rc.1`.
+- **Workspace API migration.** DSH 0.4 removed `Workspace.path`. Workspace rows
+  (picker, `/workspaces`, default workdir and `/doctor`) now resolve
+  `environments.mainDirectory(workspace.defaultEnvironmentId)`, with a fallback
+  for the legacy `path` field used by older hosts and stubs; a broken first workspace
+  no longer hides a later valid default. `create(path)` and `resolveByPath(path)` still
+  exist in 0.4 and remain in use for creation and attaching sessions.
+- **Settings RPC admission.** DSH 0.4 removed `Connection.requestRejection`; the
+  settings/save/credential/onboarding/doctor route now declares `auth: "required"`
+  explicitly on WebServer instead of relying on its unwritten default (the legacy fence
+  remains only as a compatibility fallback). Blank `workDir` values normalize to the
+  default-workspace resolution used by the runners and doctor.
+- Reviewed the installed 0.4 upgrade guides from `v0.3.0-rc.3` through
+  `v0.4.0-alpha.3`. Other listed changes (timer key rename, cordis event options,
+  agent registry already using `ctx.agents`, session-directory client imports,
+  tool-registry selectors, etc.) do not touch surfaces this plugin uses.
+
 ## [1.0.24] - 2026-12-17
 
 **The chat bridge is usable again on the DSH 0.3 line.** This release restores missing

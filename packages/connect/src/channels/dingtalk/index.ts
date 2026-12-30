@@ -34,6 +34,7 @@ export {
   buildTextReplyBody,
   isAtMentioned,
   normalizeBotMessage,
+  normalizeDingtalkCommandText,
   INBOUND_DESTINATION,
   REPLY_DESTINATION,
 } from "./message.js";
@@ -122,7 +123,7 @@ export class DingtalkService extends Service {
 
 interface ConnectLike {
   registerAdapter(adapter: unknown): void;
-  isChatAllowed?(channel: string, chatKey: string, senderKey: string): boolean;
+  isChatAllowed?(channel: string, chatKey: string, senderKey: string, text?: string): boolean;
 }
 
 /**

@@ -60,6 +60,20 @@ export function normalizeBotMessage(raw: DingtalkBotMessage, channel = "dingtalk
   };
 }
 
+/**
+ * DingTalk group messages that mention the bot include the rendered `@mention`
+ * before the text. Strip that wrapper only when a slash command follows, so
+ * `/join`, `/invite` and the existing commands reach the command parser while
+ * ordinary chat text keeps its mention untouched.
+ */
+export function normalizeDingtalkCommandText(text: string): string {
+  const trimmed = text.trim();
+  const mention = /^(?:@\S+\s+)+/.exec(trimmed);
+  if (mention === null) return text;
+  const rest = trimmed.slice(mention[0].length);
+  return rest.startsWith("/") ? rest : text;
+}
+
 /** JSON body for a plain-text reply to a message. */
 export function buildTextReplyBody(msgId: string, content: string): string {
   return JSON.stringify({ msgKey: "sampleText", msgParam: { content }, msgId });

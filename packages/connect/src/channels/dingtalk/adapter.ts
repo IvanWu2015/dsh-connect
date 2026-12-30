@@ -17,6 +17,7 @@
  */
 import type {
   ChannelAdapter,
+  ChoiceContext,
   ChoicePrompt,
   ChoiceResult,
   InboundMessage,
@@ -32,9 +33,11 @@ import {
   buildTextReplyBody,
   isAtMentioned,
   normalizeBotMessage,
+  normalizeDingtalkCommandText,
   type DingtalkBotMessage,
 } from "./message.js";
 import { dingtalkMessages, type DingtalkMessages } from "./i18n.js";
+import { baseChatId } from "../../chat-key.js";
 
 export interface DingtalkStreamAdapterConfig {
   clientId: string;
@@ -44,7 +47,7 @@ export interface DingtalkStreamAdapterConfig {
   /** Group messages must @-mention the bot (default true). */
   requireMention?: boolean;
   language?: Language;
-  isChatAllowed?: (channel: string, chatKey: string, senderKey: string) => boolean;
+  isChatAllowed?: (channel: string, chatKey: string, senderKey: string, text?: string) => boolean;
 }
 
 const CHOICE_TIMEOUT_MS = 60_000;
@@ -58,7 +61,7 @@ export class DingtalkStreamAdapter implements ChannelAdapter {
   private readonly client: DingtalkStreamClient;
   private readonly t: DingtalkMessages;
   private readonly requireMention: boolean;
-  private readonly isChatAllowed?: (channel: string, chatKey: string, senderKey: string) => boolean;
+  private readonly isChatAllowed?: (channel: string, chatKey: string, senderKey: string, text?: string) => boolean;
   private handler?: (msg: InboundMessage) => void | Promise<void>;
   private readonly senders: SenderContext;
   private readonly menus: DingtalkChoices;
@@ -99,9 +102,11 @@ export class DingtalkStreamAdapter implements ChannelAdapter {
     if (this.requireMention && raw.conversationType === "2" && !isAtMentioned(raw)) return;
     const msg = normalizeBotMessage(raw);
     if (msg === undefined) return;
-    if (this.isChatAllowed !== undefined && !this.isChatAllowed("dingtalk", msg.chatKey, msg.senderKey)) return;
-    if (this.menus.resolve(msg.chatKey, msg.senderKey, msg.text)) return;
-    await this.senders.run(msg.senderKey, async () => { await this.handler?.(msg); });
+    const commandText = normalizeDingtalkCommandText(msg.text);
+    const inbound = commandText === msg.text ? msg : { ...msg, text: commandText };
+    if (this.isChatAllowed !== undefined && !this.isChatAllowed("dingtalk", inbound.chatKey, inbound.senderKey, inbound.text)) return;
+    if (this.menus.resolve(msg.chatKey, msg.senderKey, inbound.text)) return;
+    await this.senders.run(msg.senderKey, async () => { await this.handler?.(inbound); });
   }
 
   async sendText(target: OutboundTarget, text: string): Promise<void> {
@@ -127,16 +132,22 @@ export class DingtalkStreamAdapter implements ChannelAdapter {
     _updateMessageId?: string,
     signal?: AbortSignal,
     onPresented?: (messageId: string) => void,
+    context?: ChoiceContext,
   ): Promise<ChoiceResult> {
-    const owner = this.senders.current();
+    // Never use whatever message happens to be last on the shared adapter: a
+    // queued turn or detached action-card prompt runs under an unrelated ALS
+    // context. The prompt/context captured when it was created is authoritative.
+    const owner = prompt.ownerKey ?? context?.senderKey ?? target.senderKey ?? this.senders.current();
     if (signal?.aborted) return { choice: undefined, messageId: "" };
-    const lines = [prompt.title, ""];
+    const lines = [prompt.title];
+    if (prompt.description !== undefined && prompt.description.trim() !== "") lines.push("", prompt.description);
+    lines.push("");
     prompt.options.forEach((option, i) => lines.push(`${i + 1}. ${option.label}`));
     if (prompt.footer !== undefined) lines.push("", prompt.footer);
     const text = lines.join("\n");
-    return this.menus.prompt(owner, target.chatKey, prompt.options, signal !== undefined ? signal : undefined, async () => {
+    return this.menus.prompt(owner, baseChatId(target.chatKey), prompt.options, signal !== undefined ? signal : undefined, async () => {
       if (target.replyRef !== undefined) await this.client.sendReply(target.replyRef, buildTextReplyBody(target.replyRef, text));
-    }, onPresented, this.isChatAllowed);
+    }, onPresented, this.isChatAllowed, target.chatKey);
   }
 
   async closeMenu(_messageId: string, _summary: string): Promise<void> {

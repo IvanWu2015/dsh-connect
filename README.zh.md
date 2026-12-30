@@ -35,14 +35,19 @@
 - **安全的破坏性操作**：`/clear`、`/new` 和菜单中的“新建对话”都会先请求确认，历史记录绝不会被误清。
 - **聊天中的用户选择与权限审批**：当智能体提问（`ask_user_question`）或请求权限审批（沙箱升级等）时，飞书里会直接出现带按钮的交互卡片——点按或回复文字（数字或选项标签）即可作答，无需打开 Web GUI。
 - **安全**：群聊默认要求 @提及；用户/会话允许列表；各通道凭据可通过环境变量、配置文件或 DSH 凭据库提供（由设置面板写入，且回显永不返回明文）。
+- **团队模式（可选）**：打开 `teamMode` 后，`allowUsers` 中的用户成为所有者，可以用 `/invite` 生成一次性、限时的邀请码，同事在聊天里发 `/join <邀请码>` 即可加入，无需改文件或重启。`/members`、`/role`、`/kick`、`/usage`、`/quota` 管理成员、角色、用量与每日 token 上限。详见[团队模式](#团队模式)。
+- **群聊按用户隔离（可选）**：`groupSessionMode: per-user` 让同一个群里每位成员各自拥有一个 DSH 会话与上下文，回复仍发到同一个群；默认 `shared` 保持原行为。
+- **连接体检**：在聊天里发送 `/doctor`，或在设置面板点「运行体检」，查看启用的渠道、渠道运行/连接状态（没有传输探针的渠道标为“未验证”，不会假装已连接）、默认模型、工作目录与状态目录是否可用；失败项保留原始原因，体检本身不发送测试消息。
 - **交互式菜单**：`/menu` 提供层级化点按导航（workdir / chats / settings / plugins / compact 等）——同一张卡片就地更新，支持返回/退出，连续操作中持续可用。
 - **智能图片与文件处理**：发送给机器人的图片自动下载；主模型若支持视觉则直接查看，否则由视觉模型子任务生成描述并注入——纯文本主模型不会在图片上卡住。附件/音频/视频也会下载到 workdir。
 - **Web 镜像**：每个会话可将其 DSH 会话镜像到 DSH Web GUI（`/mirror`，或通过 `autoMirror` 自动开启）。镜像锁只在飞书侧强制（`lockOwner`）：Web GUI 直接读写 DSH 会话、从不查询锁，因此互斥是单侧的（仓库层面无法修复，已如实记录）。`/new`、`/clear` 或切换会话会重置镜像指向；`autoMirror` 会为新会话重建镜像。
 - **定时提醒**：`/remind 10分钟 喝水`（或 `2h` / `14:30`）持久化一条会话级提醒，到点自动触发——不唤醒智能体、不消耗模型 token，进程重启后依然生效。`/schedule` 会与智能体自身的会话内提醒一并列出。
 - **向会话回传文件**：`/send <路径>` 把工作区文件发给会话——图片内联展示，其他文件作为附件（飞书 / Telegram）。
+- **自动交付 Agent 声明的文件（DSH 0.4）**：当智能体用 `present` 工具声明本轮交付文件时（例如生成的报告、图片或表格），插件会把它们自动发回当前聊天并附上可选描述；文件已删除或超过 20MB 时会发失败提示，不支持文件的渠道则列出路径。旧版 DSH 没有该事件时不影响原有 `/send`。
+- **DSH 0.4 操作卡片（聊天端）**：回答末尾的 `action-card` 原始 JSON 不再刷屏；聊天会显示卡片标题、说明和一个安全的主按钮（启用/创建/重试/撤销/恢复/取消）以及“暂不”。点击后由宿主 `actionCards` 服务校验并执行；未知类型或聊天端无法完成的步骤会提示去 DSH Web 操作。完整能力（例如自定义创建位置）仍以 Web 端为准。
 - **管理员广播**：`/broadcast <内容>` 向所有通道的全部已绑定会话推送消息（仅 `allowUsers` 中配置的管理员可用）。
 - **线程隔离（飞书，可选）**：开启 `threadIsolation: true` 后，群里的每个话题线程各自绑定一个独立的 DSH 会话。
-- **本地命令**（不消耗模型 token）：`/status` `/task` `/chat` `/dir` `/workspace` `/workspaces` `/plugins` `/compact` `/history` `/export` `/goals` `/schedule` `/remind` `/send` `/broadcast` `/model` `/notify` `/progress` `/mirror` `/unlock` `/renew` `/new` `/clear` `/stop` `/settings` `/help`。
+- **本地命令**（不消耗模型 token）：`/status` `/task` `/chat` `/dir` `/workspace` `/workspaces` `/plugins` `/compact` `/history` `/export` `/goals` `/schedule` `/remind` `/send` `/broadcast` `/model` `/notify` `/progress` `/mirror` `/unlock` `/renew` `/new` `/clear` `/stop` `/settings` `/doctor` `/invite` `/join` `/members` `/role` `/kick` `/usage` `/quota` `/help`。
 - **多合一、多平台**：`dsh-connect` 是唯一的插件——核心 `connect` 服务 + 全部通道适配器（飞书/Lark、Telegram、钉钉）+ Web 设置栈，全部通过一个 `channels` 选择器启用。按需启用你要用的通道。
 
 ## 仓库结构
@@ -266,6 +271,29 @@ allowBuilds:
 
 > 密钥类字段（`appSecret`/`botToken`/`clientSecret`）也可以只存进 DSH 凭据库，由 Web 设置面板写入——见 [配置参考](docs/config-reference.md)。
 
+### 团队模式
+
+`teamMode` 默认关闭，原有行为不变。开启后，`allowUsers` 中的用户成为**所有者**，可以在聊天里拉人：
+
+```yaml
+    teamMode: true
+    allowUsers: [ou_你的open_id]    # 每个启用的渠道都需要有所有者（渠道自己的 allowUsers 优先）
+    groupSessionMode: per-user      # 可选：群里每人一个独立会话；默认 shared
+```
+
+1. 保存配置并**重启 dsh**（这两项是通用设置，加载时读取）。
+2. 所有者在与机器人的聊天中发送 `/invite`，把一次性邀请码发给同事。默认 30 分钟有效；`/invite 60` 可调分钟数。`/invite-admin` 创建管理员邀请，只能由所有者使用。
+3. 新成员在机器人会话里发送 `/join <邀请码>`。邀请码按渠道隔离、只能使用一次，过期或使用后失效。
+4. 用 `/members` 看成员与角色（用量只对管理员显示）；`/usage [天数]` 看用量（管理员看全部，成员只看自己）；`/quota <用户> <tokens|off>` 设每日 token 上限（管理员；只对通过邀请加入的成员生效，配置中的所有者不受限）；`/role <用户> admin|member` 与 `/kick <用户>` 仅所有者可用。
+
+群里需要按平台要求 @机器人；Telegram 同时接受 `@机器人 /invite` 与 `/invite@机器人用户名` 两种写法（普通聊天里的 @ 不会被吃掉）。
+
+注意：团队模式打开后，`allowUsers` 为空**不再表示“允许所有人”**——没有所有者，只有被邀请的成员能用。第一次启用前请先把至少一个自己的用户 ID 填进 `allowUsers`（或对应渠道的 `allowUsers`）。没配置所有者的渠道会在 `/doctor` 和设置页的「运行体检」里直接报出来。
+
+团队状态保存在 `<stateDir>/team.json`。`groupSessionMode: per-user` 只影响群聊：同一群里的每位成员各自绑定一个会话与上下文，回复仍发到同一个群；单聊本来就是一个会话。
+
+> “每日额度”按本地自然日计算，累计输入 + 输出 token；额度是在一轮结束时记账，所以**跨过上限的那一轮会完成，下一轮才会被拒绝**。管理员可以用 `/quota <用户> off` 取消上限。额度只对通过 `/invite` 加入的成员生效；配置在 `allowUsers` 中的所有者不受限。
+
 ### 运行
 
 重启 `dsh web`（Host 插件需要进程重启才能加载），按 [飞书配置](docs/feishu-setup.zh.md)、[Telegram 配置](docs/telegram-setup.zh.md) 或 [钉钉配置](docs/dingtalk-setup.zh.md) 完成平台侧的订阅，然后与机器人聊天。
@@ -299,6 +327,15 @@ allowBuilds:
 | `/new`（`/reset`） | 开始新对话（请求确认） |
 | `/clear` | 清空当前对话（请求确认） |
 | `/stop`（`/cancel`） | 停止当前任务 |
+| `/doctor` | 运行连接体检（渠道、模型、工作目录、状态目录） |
+| `/invite [分钟]` | 生成一次性成员邀请码（管理员，默认 30 分钟） |
+| `/invite-admin [分钟]` | 生成管理员邀请码（仅所有者） |
+| `/join <邀请码>` | 用邀请码加入团队（新成员） |
+| `/members` | 查看团队成员、角色与今日用量 |
+| `/role <用户> <admin\|member>` | 修改成员角色（仅所有者） |
+| `/kick <用户>` | 移除已加入的成员（仅所有者） |
+| `/usage [天数]` | 查看团队或个人用量（管理员看全部，成员只看自己） |
+| `/quota [用户] [tokens\|off]` | 查看或设置每日 token 上限（管理员可设置） |
 | `/help` | 列出所有命令 |
 
 > 所有 `/` 命令都由插件在本地执行，不消耗模型 token；其他任何文本都会作为任务发送给 DSH 智能体。
@@ -316,6 +353,8 @@ allowBuilds:
 | `language` | `zh` | 面向用户的消息语言：`zh`（默认）或 `en` |
 | `allowUsers` | `[]` | 发送者允许列表（空 = 允许所有人） |
 | `allowChats` | `[]` | 会话允许列表（空 = 允许所有人） |
+| `teamMode` | `false` | 团队模式：`allowUsers` 成为所有者，邀请的成员保存在 `stateDir/team.json`；开启后空 `allowUsers` 不再表示允许所有人。需重启 |
+| `groupSessionMode` | `shared` | 群聊会话粒度：`shared`（整群一个会话）或 `per-user`（每位群成员独立会话与上下文，回复仍回群）。需重启 |
 | `stateDir` | `./.dsh-connect` | 绑定路由 `bindings.json` 的存放目录 |
 | `autoMirror` | `true` | 为每个新会话自动创建 Web 镜像会话 |
 | `streamHeartbeatMs` | `60000` | 流式卡片存活心跳间隔（毫秒）；`0` 禁用 |

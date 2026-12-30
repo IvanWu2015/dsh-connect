@@ -35,14 +35,19 @@ The point of the plugin is the conversation, so that is what comes first.
 - **Safe destructive actions**: `/clear`, `/new` and the menu's “新建对话” ask for confirmation first, so history is never wiped by accident.
 - **User choices & permission approvals in chat**: when the agent asks a question (`ask_user_question`) or requests a permission approval (sandbox escalation etc.), an interactive card with buttons appears right in Feishu — answer by tapping or by replying with text (number or option label); no need to open the Web GUI.
 - **Security**: groups require @mention by default; user/chat allowlists; per-channel credentials via environment variables, the config file, or the DSH credential store (written from the settings pane, never echoed back in the clear).
+- **Team mode (optional)**: with `teamMode` on, users in `allowUsers` become owners. They create single-use, expiring invite codes with `/invite`; a colleague joins by sending `/join <code>` in chat — no file edit or restart. `/members`, `/role`, `/kick`, `/usage` and `/quota` manage members, roles, usage and daily token limits. See [Team mode](#team-mode).
+- **Per-user group sessions (optional)**: `groupSessionMode: per-user` gives each sender in a group their own DSH session and context while replies still go to the same group. The default `shared` keeps the original behaviour.
+- **Connection check**: send `/doctor` in chat, or press **Run check** in the settings pane, to see enabled channels, channel runtime/connection state (a channel without a transport probe is marked “unverified” rather than pretending it is connected), default model, and whether the workspace and state directory are usable. A failure keeps its raw reason; the check sends no test messages.
 - **Interactive menus**: `/menu` offers hierarchical point-and-click navigation (workdir / chats / settings / plugins / compact, …) — the same card updates in place, supports back/exit, and stays usable across consecutive actions.
 - **Smart image & file handling**: images sent to the bot are downloaded automatically; if the main model supports vision it sees them directly, otherwise a vision-model sub-task describes them and the description is injected — so a text-only main model never stalls on images. Attached files/audio/video are also downloaded into the workdir.
 - **Web mirror**: each chat can mirror its DSH session into the DSH Web GUI (`/mirror`, or automatic via `autoMirror`). The mirror lock is enforced only on the Feishu side (`lockOwner`): the Web GUI reads/writes the DSH session directly and never consults the lock, so mutual exclusion is one-sided (not fixable at the repository level — documented as-is). `/new`, `/clear` or switching sessions resets the mirror target; `autoMirror` rebuilds it for new sessions.
 - **Scheduled reminders**: `/remind 10分钟 喝水` (or `2h` / `14:30`) persists a chat-level reminder that fires without waking the agent — no model tokens spent — and survives process restarts. `/schedule` lists these together with the agent's own in-session reminders.
 - **Send files back to the chat**: `/send <path>` delivers a workspace file — images inline, other files as attachments (feishu / telegram).
+- **Automatic delivery of agent-declared files (DSH 0.4)**: when an agent calls the `present` tool to declare this turn's deliverables (reports, images, spreadsheets…), the plugin sends those files back to the originating chat with their optional descriptions. A deleted or >20MB file produces a failure notice; channels without file support get the paths. Older DSH versions without the event keep the existing `/send` behaviour.
+- **DSH 0.4 action cards (chat-side)**: the raw `action-card` JSON at the end of an answer no longer floods the chat. The bot shows the card's title, brief, one safe primary button (Enable / Create / Retry / Undo / Restore / Cancel) and “Not now”. A tap runs through the Host `actionCards` service's validation and recording; unknown kinds or steps that need the full Web controls get a prompt to continue in DSH Web.
 - **Admin broadcast**: `/broadcast <text>` pushes a message to every bound chat across all channels (admins listed in `allowUsers`).
 - **Thread isolation (feishu, optional)**: `threadIsolation: true` keeps each group thread in its own DSH session.
-- **Local commands** (no model tokens): `/status` `/task` `/chat` `/dir` `/workspace` `/workspaces` `/plugins` `/compact` `/history` `/export` `/goals` `/schedule` `/remind` `/send` `/broadcast` `/model` `/notify` `/progress` `/mirror` `/unlock` `/renew` `/new` `/clear` `/stop` `/settings` `/help`.
+- **Local commands** (no model tokens): `/status` `/task` `/chat` `/dir` `/workspace` `/workspaces` `/plugins` `/compact` `/history` `/export` `/goals` `/schedule` `/remind` `/send` `/broadcast` `/model` `/notify` `/progress` `/mirror` `/unlock` `/renew` `/new` `/clear` `/stop` `/settings` `/doctor` `/invite` `/join` `/members` `/role` `/kick` `/usage` `/quota` `/help`.
 - **All-in-one, multi-platform**: `dsh-connect` is the single plugin — the core `connect` service plus every channel adapter (Feishu/Lark, Telegram, DingTalk) and the web-settings stack, all behind one `channels` selector. Enable exactly the channels you use.
 
 ## Repository layout
@@ -282,6 +287,29 @@ Append to the profile's `cordis.patch.yml` (`$DSH_HOME/profiles/web/cordis.patch
 
 > Credentials (`appSecret`/`botToken`/`clientSecret`) can instead live in the DSH credential store and be written from the Web settings pane — see [docs/config-reference.md](docs/config-reference.md).
 
+### Team mode
+
+`teamMode` is off by default, so existing behaviour is unchanged. When on, users listed in `allowUsers` become **owners** who can bring people in from chat:
+
+```yaml
+    teamMode: true
+    allowUsers: [ou_your_open_id]    # every enabled channel needs an owner (a channel's own allowUsers wins)
+    groupSessionMode: per-user       # optional: one session per group member; default shared
+```
+
+1. Save the config and **restart dsh** (both are general settings read at load).
+2. An owner sends `/invite` in a chat with the bot and gives the single-use code to a colleague. It is valid for 30 minutes by default; `/invite 60` sets the minutes. `/invite-admin` creates an administrator invite and is owner-only.
+3. The new member sends `/join <code>` in a bot chat. Codes are channel-scoped, single-use, and stop working when used or expired.
+4. `/members` lists the roster and roles (only admins see usage); `/usage [days]` shows usage (admins see everyone, members only themselves); `/quota <user> <tokens|off>` sets a daily token limit (admins; invited members only — configured owners are exempt); `/role <user> admin|member` and `/kick <user>` are owner-only.
+
+In groups, @mention the bot as your platform requires. Telegram accepts both `@bot /invite` and `/invite@botusername` (ordinary chat text keeps its @mention).
+
+Note: with team mode on, an empty `allowUsers` **no longer means “allow everyone”** — there is no owner, and only invited members may use the bot. Before enabling it, put at least your own user id in `allowUsers` (or in the channel's own `allowUsers`). `/doctor` and the settings pane's connection check call out an enabled channel with no configured owner.
+
+Team state lives in `<stateDir>/team.json`. `groupSessionMode: per-user` affects groups only: each member of a group gets their own session and context, while replies still land in the same group. Direct messages were already one conversation per chat.
+
+> The daily limit counts input + output tokens per local calendar day. Usage is recorded when a turn ends, so **the turn that crosses the limit completes and the next turn is refused**. Admins can clear a limit with `/quota <user> off`. Limits apply only to members who joined through `/invite`; owners configured in `allowUsers` are exempt.
+
 ### Run
 
 Restart `dsh web` (Host plugins require a process restart to load), complete the platform-side subscription per [docs/feishu-setup.md](docs/feishu-setup.md), [docs/telegram-setup.md](docs/telegram-setup.md) or [docs/dingtalk-setup.md](docs/dingtalk-setup.md), then chat with the bot.
@@ -315,6 +343,15 @@ Restart `dsh web` (Host plugins require a process restart to load), complete the
 | `/new` (`/reset`) | Start a new conversation (asks for confirmation) |
 | `/clear` | Clear the current conversation (asks for confirmation) |
 | `/stop` (`/cancel`) | Stop the current task |
+| `/doctor` | Run a connection check (channels, model, workspace, state directory) |
+| `/invite [minutes]` | Create a single-use member invite code (admins; default 30 minutes) |
+| `/invite-admin [minutes]` | Create an administrator invite code (owners only) |
+| `/join <code>` | Join the team with an invite code (new members) |
+| `/members` | List team members, roles and today's usage |
+| `/role <user> <admin\|member>` | Change a member's role (owners only) |
+| `/kick <user>` | Remove a joined member (owners only) |
+| `/usage [days]` | Show team or personal usage (admins see everyone; members only themselves) |
+| `/quota [user] [tokens\|off]` | Show or set the daily token limit (admins can set it) |
 | `/help` | List all commands |
 
 > All `/` commands are executed locally by the plugin and consume no model tokens; any other text is sent to the DSH agent as a task.
@@ -332,6 +369,8 @@ Restart `dsh web` (Host plugins require a process restart to load), complete the
 | `language` | `zh` | User-facing message language: `zh` (default) or `en` |
 | `allowUsers` | `[]` | Sender allowlist (empty = allow all) |
 | `allowChats` | `[]` | Chat allowlist (empty = allow all) |
+| `teamMode` | `false` | Team mode: `allowUsers` become owners, invited members are stored in `stateDir/team.json`; when on, an empty `allowUsers` no longer allows everyone. Requires a restart |
+| `groupSessionMode` | `shared` | Group granularity: `shared` (one session per group) or `per-user` (each group member gets their own session and context; replies still go to the group). Requires a restart |
 | `stateDir` | `./.dsh-connect` | Directory for the binding route `bindings.json` |
 | `autoMirror` | `true` | Automatically create a Web mirror session for every new chat |
 | `streamHeartbeatMs` | `60000` | Streaming-card liveness heartbeat (ms); `0` disables it |

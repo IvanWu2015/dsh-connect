@@ -10,7 +10,8 @@
  *
  * @module dsh-connect
  */
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { accessSync, constants as fsConstants, statSync } from "node:fs";
 import type { Context } from "@deepseek-ai/cordis";
 import z from "@deepseek-ai/schemastery";
 import { ConnectService } from "./service.js";
@@ -50,6 +51,8 @@ import { register as feishuRegister, loadCredentials, onboardFeishu, saveCredent
 import { register as telegramRegister } from "./channels/telegram/index.js";
 import { register as dingtalkRegister } from "./channels/dingtalk/index.js";
 import { register as webRegister } from "./channels/web/index.js";
+import { buildDoctorReport, type DirectoryProbe, type DoctorReport } from "./doctor.js";
+import { firstWorkspaceDirectory, type WorkspaceRegistryLike } from "./workspace-path.js";
 
 export { ConnectService } from "./service.js";
 export { AgentRunner, resolveConnectConfig } from "./runner.js";
@@ -68,6 +71,10 @@ export type { MenuId, MenuItem } from "./menus.js";
 export { InboundDedup } from "./dedup.js";
 export { retry, withOutboundRetry } from "./retry.js";
 export type { RetryOptions } from "./retry.js";
+export { TeamStore, dayKey, generateInviteCode, normalizeInviteCode } from "./team.js";
+export type { InviteCreated, RedeemResult, TeamInvite, TeamMember, TeamMutationResult, TeamRole, UsageDay, UsageTotals } from "./team.js";
+export { buildDoctorReport, doctorReady } from "./doctor.js";
+export type { DirectoryProbe, DoctorCheck, DoctorCheckId, DoctorReport, DoctorStatus } from "./doctor.js";
 export { acquire as acquireLock, canWrite as lockCanWrite, isLockTimedOut, release as releaseLockState, DEFAULT_LOCK_TIMEOUT_MS } from "./mirror-lock.js";
 export type { LockState, QueuedMessage } from "./mirror-lock.js";
 export { ReminderStore, formatRemindAt, parseRemindTime } from "./scheduler.js";
@@ -292,6 +299,16 @@ export const Config = z.object({
   allowUsers: z.array(z.string()).volatile(),
   /** Chat allowlist; empty = all chats allowed. */
   allowChats: z.array(z.string()).volatile(),
+  /**
+   * Opt-in team mode: configured allowUsers become owners; invited members and
+   * admins are persisted under stateDir/team.json. Off by default.
+   */
+  teamMode: z.boolean().volatile(),
+  /**
+   * Group conversation granularity: `shared` (default) or `per-user` (one DSH
+   * session + binding per group sender). Takes effect on next restart.
+   */
+  groupSessionMode: z.union([z.const("shared"), z.const("per-user")]).volatile(),
   /**
    * Per-channel access control. Identifiers are channel-specific — a Feishu
    * `ou_…` open id is meaningless to Telegram, whose user ids are numeric — so a
@@ -576,6 +593,120 @@ export async function apply(ctx: Context, config: ConnectSettingsConfig | null =
   // credential store, never in either store this file touches), which is
   // exactly the projection `sectionOf` performs — the same one the write path
   // applies, so the fallback store cannot drift from the entry.
+  // Connection health: one function feeds both `/doctor` in chat and the
+  // settings-pane button. It observes the running config/runtime, not a fresh
+  // speculative load, so a check cannot describe a state the user is not in.
+  const probeDirectory = (path: string): DirectoryProbe => {
+    try {
+      if (!statSync(path).isDirectory()) return "unwritable";
+      accessSync(path, fsConstants.W_OK);
+      return "writable";
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT") {
+        // A missing stateDir is created on first write only if its nearest
+        // existing ancestor is a writable directory. Do not report a green
+        // result for e.g. /tmp/readonly-parent/new-state.
+        let parent = dirname(path);
+        for (;;) {
+          try {
+            if (!statSync(parent).isDirectory()) return "unwritable";
+            accessSync(parent, fsConstants.W_OK);
+            return "missing";
+          } catch (parentError) {
+            const parentCode = (parentError as NodeJS.ErrnoException).code;
+            if (parentCode !== "ENOENT") return "unwritable";
+            const up = dirname(parent);
+            if (up === parent) return "unknown";
+            parent = up;
+          }
+        }
+      }
+      if (code === "EACCES" || code === "EPERM" || code === "ENOTDIR" || code === "EROFS") return "unwritable";
+      return "unknown";
+    }
+  };
+  const runDoctor = async (workDirOverride?: string): Promise<DoctorReport> => {
+    const current = sectionOf(materializeConfig(rawConfig)) as ChannelsConfig & Record<string, unknown>;
+    const wanted = (Array.isArray(current.channels) ? current.channels : [...CHANNELS])
+      .filter((name): name is ChannelName => CHANNELS.includes(name as ChannelName));
+    const enabled = [...new Set(wanted)];
+    const active = runtime.active();
+    const failures: Record<string, string> = { ...runtime.failures() };
+    // A registration that caught its own constructor/start error is marked
+    // active by ChannelRuntime but has no adapter. That channel is dead, not a
+    // healthy "running, unverified" endpoint.
+    for (const id of enabled) {
+      if (active.includes(id) && connect.getAdapter(id) === undefined && failures[id] === undefined) failures[id] = "not-initialized";
+    }
+    const channelStatus = composeChannelStatus({
+      channels: CHANNELS,
+      enabled,
+      active,
+      failures,
+      probe: (id) => {
+        try {
+          return connect.getAdapter(id)?.connectionStatus?.();
+        } catch (error) {
+          ctx.logger?.warn?.(`connect: doctor probe for ${id} failed: ${String(error)}`);
+          return undefined;
+        }
+      },
+    });
+    let teamOwnerCount = 0;
+    const teamChannelsWithoutOwner: string[] = [];
+    if (connect.config.teamMode) {
+      const owners = new Set<string>();
+      for (const channel of enabled) {
+        const users = connect.config.channelAccess[channel]?.allowUsers ?? connect.config.allowUsers;
+        const present = users.filter((user) => user !== "");
+        if (present.length === 0) teamChannelsWithoutOwner.push(channel);
+        for (const user of present) owners.add(user);
+      }
+      teamOwnerCount = owners.size;
+    }
+    let model: { provider?: string; model?: string } | undefined;
+    let modelRegistered: boolean | undefined;
+    try {
+      const selection = (ctx.get("agentDefaultModel") as
+        | { currentSelection?: () => { provider?: string; model?: string } }
+        | undefined)?.currentSelection?.();
+      if (selection !== undefined) model = { provider: selection.provider, model: selection.model };
+      const llm = ctx.get("llm") as { listProviders?: () => readonly { id?: string }[] } | undefined;
+      if (model?.provider !== undefined && typeof llm?.listProviders === "function") {
+        const providers = llm.listProviders();
+        if (Array.isArray(providers)) modelRegistered = providers.some((entry) => entry.id === model?.provider);
+      }
+    } catch {
+      model = undefined;
+    }
+    let workDir = workDirOverride ?? connect.config.workDir;
+    if (workDir === undefined || workDir.trim() === "") {
+      try {
+        const registry = ctx.get("workspaceRegistry") as WorkspaceRegistryLike | undefined;
+        workDir = firstWorkspaceDirectory(registry) ?? process.cwd();
+      } catch {
+        workDir = process.cwd();
+      }
+    }
+    const stateDir = resolveStateDir(connect.config);
+    return buildDoctorReport({
+      enabled,
+      active,
+      failures,
+      channelStatus,
+      teamMode: connect.config.teamMode,
+      teamOwnerCount,
+      teamChannelsWithoutOwner,
+      ...(model === undefined ? {} : { model }),
+      ...(modelRegistered === undefined ? {} : { modelRegistered }),
+      workDir,
+      workDirProbe: probeDirectory(workDir),
+      stateDir,
+      stateDirProbe: probeDirectory(stateDir),
+    });
+  };
+  connect.doctor = runDoctor;
   const settingsSeed: Record<string, unknown> = { ...sectionOf(finalCfg) };
   // A box rather than a `let`: the service takes the registry as a getter (its
   // three `onboarding.*` endpoints forward to it) while the registry needs the
@@ -634,6 +765,7 @@ export async function apply(ctx: Context, config: ConnectSettingsConfig | null =
     // instance rather than re-reading the file: the merge that decides the
     // answer lives in its constructor, and a second read could disagree.
     sharedOverrideKeys: () => connect.sharedOverrideKeys(),
+    doctor: runDoctor,
   });
 
   // One-click Feishu bot creation, driven by the pane's button. The whole flow

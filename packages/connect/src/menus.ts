@@ -9,6 +9,7 @@
  */
 import type { Messages } from "./i18n.js";
 import type { InboundMessage, OutboundTarget, TurnReason } from "./types.js";
+import { workspaceRows, type WorkspaceRegistryLike } from "./workspace-path.js";
 
 export type MenuId =
   | "root"
@@ -112,7 +113,7 @@ export interface WorkspaceInfo {
 
 /** Dedupe (case-insensitive, trailing-slash-normalized) the workspace candidates. */
 export function listWorkspaces(opts: {
-  registry?: { list?: () => readonly { path: string; title: string }[] } | undefined;
+  registry?: WorkspaceRegistryLike | undefined;
   workDir: string;
   currentDirLabel: string;
   workspaces: readonly string[];
@@ -127,7 +128,7 @@ export function listWorkspaces(opts: {
     out.push({ path, title: title || path });
   };
   add(opts.workDir, opts.currentDirLabel);
-  for (const w of opts.registry?.list?.() ?? []) add(w.path, w.title);
+  for (const w of workspaceRows(opts.registry)) add(w.path, w.title);
   for (const p of opts.workspaces) add(p, p);
   return out;
 }

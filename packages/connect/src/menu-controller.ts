@@ -43,14 +43,14 @@ export interface MenuHost {
   setModel(provider: string, model: string, msg: InboundMessage): Promise<void>;
   showStatus(target: OutboundTarget): Promise<void>;
   showTasks(target: OutboundTarget): Promise<void>;
-  showHistory(target: OutboundTarget, limit: number): Promise<void>;
+  showHistory(target: OutboundTarget, limit: number, senderKey?: string): Promise<void>;
   showGoals(target: OutboundTarget): Promise<void>;
   showSchedule(target: OutboundTarget): Promise<void>;
   showPlugins(target: OutboundTarget): Promise<void>;
   showSettings(target: OutboundTarget): Promise<void>;
-  compact(target: OutboundTarget): Promise<void>;
-  collectWorkdirSessions(): Promise<{ sessionId: string; title: string }[]>;
-  switchTo(sessionId: string, ownerKey: string): Promise<void>;
+  compact(target: OutboundTarget, msg?: InboundMessage): Promise<void>;
+  collectWorkdirSessions(senderKey?: string): Promise<{ sessionId: string; title: string }[]>;
+  switchTo(sessionId: string, ownerKey: string): Promise<boolean>;
   confirmAction(target: OutboundTarget, promptText: string, messageId?: string): Promise<boolean>;
 }
 
@@ -58,7 +58,7 @@ export class MenuController {
   constructor(private readonly host: MenuHost) {}
 
     async openMenu(target: OutboundTarget, msg: InboundMessage, menuId: MenuId, stack: MenuId[] = [], cardId?: string): Promise<void> {
-    const items = await this.menuItems(menuId);
+    const items = await this.menuItems(menuId, msg);
     const options: ChoiceOption[] = items.map((i) => ({ id: i.id, label: i.label }));
     options.push({ id: "menu:exit", label: this.host.t.menuExit });
     if (stack.length > 0) options.push({ id: "menu:back", label: this.host.t.menuBack });
@@ -132,7 +132,7 @@ export class MenuController {
     }
   }
 
-    private async menuItems(menuId: MenuId): Promise<MenuItem[]> {
+    private async menuItems(menuId: MenuId, msg: InboundMessage): Promise<MenuItem[]> {
     switch (menuId) {
       case "root":
         return [
@@ -140,10 +140,10 @@ export class MenuController {
           { id: "chat", label: this.host.t.menuChatAction, onSelect: (t, m, cardId) => this.openMenu(t, m, "chat", ["root"], cardId) },
           { id: "status", label: this.host.t.menuStatusAction, leaf: true, onSelect: async (t) => { await this.host.showStatus(t); } },
           { id: "task", label: this.host.t.menuTaskAction, leaf: true, onSelect: async (t) => { await this.host.showTasks(t); } },
-          { id: "history", label: this.host.t.menuHistoryAction, leaf: true, onSelect: async (t) => { await this.host.showHistory(t, 10); } },
+          { id: "history", label: this.host.t.menuHistoryAction, leaf: true, onSelect: async (t, m) => { await this.host.showHistory(t, 10, m.senderKey); } },
           { id: "goals", label: this.host.t.menuGoalsAction, leaf: true, onSelect: async (t) => { await this.host.showGoals(t); } },
           { id: "schedule", label: this.host.t.menuScheduleAction, leaf: true, onSelect: async (t) => { await this.host.showSchedule(t); } },
-          { id: "compact", label: this.host.t.menuCompactAction, leaf: true, onSelect: async (t) => { await this.host.compact(t); } },
+          { id: "compact", label: this.host.t.menuCompactAction, leaf: true, onSelect: async (t, m) => { await this.host.compact(t, m); } },
           { id: "plugins", label: this.host.t.menuPluginsAction, leaf: true, onSelect: async (t) => { await this.host.showPlugins(t); } },
           { id: "settings", label: this.host.t.menuSettingsAction, onSelect: (t, m, cardId) => this.openMenu(t, m, "settings", ["root"], cardId) },
         ];
@@ -165,7 +165,7 @@ export class MenuController {
         const active = binding?.sessionId;
         const hasWebMirror = binding?.webMirrorSessionId !== undefined;
 
-        const items: MenuItem[] = (await this.host.collectWorkdirSessions()).map(({ sessionId, title }) => {
+        const items: MenuItem[] = (await this.host.collectWorkdirSessions(msg.senderKey)).map(({ sessionId, title }) => {
           const isMirrored = hasWebMirror && binding?.webMirrorSessionId === sessionId;
           const mirrorIndicator = isMirrored ? ` ${this.host.t.webMirrorIndicator}` : "";
           const activeIndicator = sessionId === active ? "●" : "○";
@@ -174,8 +174,8 @@ export class MenuController {
             label: `${activeIndicator} ${title || sessionId}${mirrorIndicator}`,
             leaf: true,
             onSelect: async (t, m) => {
-              await this.host.switchTo(sessionId, m.senderKey);
-              return this.host.t.sessionSwitched(title || sessionId);
+              const switched = await this.host.switchTo(sessionId, m.senderKey);
+              return switched ? this.host.t.sessionSwitched(title || sessionId) : this.host.t.sessionAccessDenied;
             },
           };
         });

@@ -122,17 +122,22 @@ The **liveness heartbeat** is repeating chatter ("still here"), so only `full` g
 - **Media handling** — downloads user images/attachments, passes them to a vision-capable model (or a configured vision model) so text-only main models never stall on images.
 - **Locking & queuing** — a per-chat write lock is held by the chat side, and messages that arrive while another writer holds it are queued and drained on release. **The lock is one-sided, and that is worth knowing before you rely on it:** it is enforced only on the chat side. The Web GUI reads the mirrored session straight out of DSH's session store and never sends inbound messages through this plugin, so it is write-always — the Web side cannot be made to respect the lock from this repository, and a Web user editing the same session is not blocked by it. Running the same session from two writers at once is therefore possible, not prevented.
 - **Web mirror (auto)** — every Feishu conversation is automatically available in the DSH Web GUI as a mirrored session (disable with `autoMirror: false`).
+- **Team mode (optional)** — with `teamMode: true`, `allowUsers` become owners; `/invite` creates single-use, expiring, channel-scoped invite codes and a new member joins by sending `/join <code>` in chat. `/members`, `/role`, `/kick`, `/usage` and `/quota` manage members, roles, usage and daily token limits; invitations and membership persist in `<stateDir>/team.json`. No config edit or restart is needed to bring someone in.
+- **Per-user group sessions (optional)** — `groupSessionMode: per-user` gives each member of a group their own DSH session, binding and context while replies still land in the same group. The default `shared` keeps the one-session-per-group behaviour.
+- **Connection check** — `/doctor` or the settings pane's **Run check** button inspects enabled channels, channel runtime/connection state (a channel without a transport probe is marked “running (unverified)” rather than pretending it is connected), the default model, and whether the workspace and state directory are usable. A failure keeps its raw reason. It sends no test message and is not a live-platform end-to-end test.
+- **Automatic DSH 0.4 deliverables** — when an agent declares files with the `present` tool, the runner reads the durable `deliverables/presented` session event and sends **workspace-contained** files back to the originating chat as attachments (with their optional descriptions). A model declaration is not treated as permission to upload arbitrary host files: paths outside the configured work directory/workspaces are refused, and a refused path is not echoed in full. A channel without `sendFile` gets a path list for allowed files instead. Oversized, vanished or out-of-scope files produce their own notice, never silence.
+- **DSH 0.4 action cards (chat-side)** — the raw `action-card` JSON at the end of an answer is hidden; chat shows the title, brief, one safe primary button for the built-in enable-plugin and create-page kinds (including retry/undo/restore/cancel where applicable) and “Not now”. A tap goes through the Host `actionCards` service for validation and recording. Unknown kinds or steps that need the full Web controls get a prompt to continue in DSH Web; chat does not yet expose custom location or other full controls.
 
-**Who is it for?** Anyone running DSH who wants to operate agents from a chat platform — solo operators running a bot for their own workspaces, and small teams sharing a bot in group chats with an allowlist.
+**Who is it for?** Anyone running DSH who wants to operate agents from a chat platform — solo operators running a bot for their own workspaces, and small teams that invite colleagues through team mode and share a bot in group chats.
 
 ## Compatibility
 
 | Aspect | Value |
 |---|---|
-| DSH version | `^0.3.0-rc.2` (`engines.dsh`) |
-| Cordis | `^4.2.0` |
+| DSH version | `^0.4.0-rc.1` (`engines.dsh`) |
+| Cordis | `^4.3.0` |
 | Node.js | ≥ 20 (ESM, `NodeNext`) |
-| Last verified | **2026-12-17** against DSH `0.3.0-rc.3` on Windows — host load, a real Feishu reply, the complete automated suite, and an end-to-end round trip against an isolated live `dsh` host |
+| Last verified | **2026-12-30** against DSH `0.4.0-rc.1` on Windows — host load, the complete automated suite, and an end-to-end round trip against an isolated live `dsh` host |
 
 **Keep compatibility declarations and SDK usage in step with the host.** DSH
 reads `engines.dsh` before the older SDK peer ranges; a compatible declaration
@@ -141,6 +146,14 @@ event reads to `readEvents()` and uses only type imports for the SDK's service
 interfaces. The SDK regression suite runs against the target versions; platform
 operators upgrading DSH should run the complete test suite and verify their
 enabled channel before deployment.
+
+DSH 0.4 changed a workspace from “one directory” to a record that owns an
+environment of directories: `Workspace.path` is gone. `dsh-connect` now reads a
+workspace's main directory through
+`ctx.workspaceRegistry.environments.mainDirectory(workspace.defaultEnvironmentId)`
+(shared by `/dir`, `/workspaces`, creation and the connection check) while still
+accepting the old `path` field when present. No `bindings.json` or chat-state
+migration is needed.
 
 DSH refuses to load a plugin whose range does not cover it, so a stale range is
 at least loud: a manifest with no matching declaration is rejected with *"may
@@ -296,6 +309,31 @@ When a question is **cancelled before you answer it** (the task was stopped, the
 
 "This action is no longer active" means the card has expired — it auto-closes after 60 s idle, so ask again. A double tap, or a tap landing right after the previous question was answered, falls inside the card's redraw window and is ignored silently rather than misreported as expired. Tapping 「Show options」 on an expired card redraws the question **immediately**, without waiting.
 
+## Team mode and the connection check
+
+`teamMode` is off by default, so existing behaviour is unchanged. When on, users listed in `allowUsers` become **owners** who can bring people in from chat:
+
+```yaml
+    teamMode: true
+    allowUsers: [ou_your_open_id]    # every enabled channel needs an owner (a channel's own allowUsers wins)
+    groupSessionMode: per-user       # optional: one session per group member; default shared
+```
+
+1. Save the config and **restart dsh** (both are general settings read at load).
+2. An owner sends `/invite` in a chat with the bot and gives the single-use code to a colleague. It is valid for 30 minutes by default; `/invite 60` sets the minutes. `/invite-admin` creates an administrator invite and is owner-only.
+3. The new member sends `/join <code>` in a bot chat. Codes are channel-scoped, single-use, and stop working when used or expired.
+4. `/members` lists the roster and roles (only admins see usage); `/usage [days]` shows usage (admins see everyone, members only themselves); `/quota <user> <tokens|off>` sets a daily token limit (admins; invited members only — configured owners are exempt); `/role <user> admin|member` and `/kick <user>` are owner-only.
+
+In groups, @mention the bot as your platform requires. Telegram accepts both `@bot /invite` and `/invite@botusername` (ordinary chat text keeps its @mention).
+
+**Important semantics change**: with team mode on, an empty `allowUsers` **no longer means “allow everyone”** — with no owner, only invited members may use the bot. Before enabling it, put at least your own user id in `allowUsers` (or in the channel's own `allowUsers`). `/doctor` and the settings pane's connection check call out an enabled channel with no configured owner.
+
+**Daily quota**: input + output tokens accumulate per local calendar day. Usage is recorded when a turn ends, so **the turn that crosses the limit completes and the next turn is refused**. An admin can clear a limit with `/quota <user> off`. Limits apply only to members who joined through `/invite`; owners configured in `allowUsers` are exempt. This usage/quota ledger is for team mode control, not billing.
+
+**Per-user group sessions**: `groupSessionMode: per-user` affects groups only — each member of a group gets their own session and context while replies still land in the same group. Direct messages were already one conversation per chat. Turning it on **does not split or copy an existing shared group session**: each member starts a fresh scoped binding, while the old shared binding (and reminders created under it) stay on disk and old reminders still fire. Manage/clear old reminders before switching; switching back likewise resumes only the shared binding. Members can use `/chat` only within their own scope; channel-scoped team admins can `/broadcast` only inside their channel and only owners can change roles or kick members. Owners are defined only by `allowUsers`; promote a member there to make them exempt from dynamic roles/quotas, then remove them from `allowUsers` to revoke them.
+
+**Connection check**: send `/doctor` in chat, or open **Settings → dsh-connect → Connection check → Run check**. The report covers enabled channels, runtime/connection state with failure reasons, default model, workspace writability, state-directory writability, and whether team mode has an owner. It **does not send a test message**, nor verify external platform permissions or event subscriptions; real usability is still shown by the channel's live state and actual messages.
+
 ## Configuration
 
 Configuration lives in the DSH profile patch (`cordis.patch.yml`) under the plugin's `config:`. `dsh.shared.config.json` in the project root (or its parent) can supply workspace/state defaults that take precedence for those keys.
@@ -311,6 +349,8 @@ Configuration lives in the DSH profile patch (`cordis.patch.yml`) under the plug
 | `language` | `zh` | User-facing message language: `zh` / `en` |
 | `allowUsers` | `[]` | **Fallback** sender allowlist, used only by a channel that sets none of its own. Identifiers are channel-specific, so each channel has its own list on its card; a channel declaring an empty list allows everyone, overriding this |
 | `allowChats` | `[]` | **Fallback** chat allowlist; a channel's own list wins. See `allowUsers` |
+| `teamMode` | `false` | Team mode: `allowUsers` become owners; invited members/admins persist in `<stateDir>/team.json`. When on, an empty `allowUsers` no longer allows everyone. Requires a restart |
+| `groupSessionMode` | `shared` | Group granularity: `shared` (one session per group) or `per-user` (each group member gets their own session and context; replies still go to the group). Requires a restart |
 | `<channel>.allowUsers` | `[]` | That channel's sender allowlist, in that channel's own id format (Feishu `ou_…`, Telegram numeric). Empty = no restriction for this channel; absent = use the fallback above |
 | `<channel>.allowChats` | `[]` | That channel's chat allowlist. Empty = every chat; absent = use the fallback |
 | `stateDir` | `.dsh-connect` | Directory holding the `bindings.json` route store (env `DSH_CONNECT_STATE_DIR` overrides) |
@@ -389,6 +429,7 @@ Environment variables (`FEISHU_*`, `TELEGRAM_*`, `DINGTALK_*`, `DSH_CONNECT_STAT
 
 - **Files written**
   - `<stateDir>/bindings.json` (default `.dsh-connect/`) — the chat ⇄ session route store (chat keys, session ids, mirror and lock state).
+  - `<stateDir>/team.json` (default `.dsh-connect/`) — team-mode members, roles, single-use invitations and per-day token usage. Usage may be recorded even when team mode is off; the file is local to this machine.
   - `<stateDir>/dsh-connect-settings.json` (default `.dsh-connect/`) — the non-secret compatibility mirror, see `settingsStatePath`.
   - `<profile dir>/.dsh-connect-legacy-imported` — a marker recording that the one-shot upgrade import ran. It sits beside the profile entry the import writes to (see [Upgrading from 0.9.0](#upgrading-from-090)), and its contents are a sentence saying where the settings came from; nothing is stored in it.
   - this plugin's entry in the active **profile patch** (`profileContext.patchPath`, `cordis.patch.yml`) — written through DSH's first-party `settings` service (atomic, file-locked, comment-preserving).

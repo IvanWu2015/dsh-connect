@@ -56,7 +56,7 @@ export const Config = z.object({
 interface ConnectLike {
   registerAdapter(adapter: unknown): void;
   /** Allowlist gate usable by adapters before they download message resources. */
-  isChatAllowed?(channel: string, chatKey: string, senderKey: string): boolean;
+  isChatAllowed?(channel: string, chatKey: string, senderKey: string, text?: string): boolean;
 }
 
 function start(connect: ConnectLike, config: FeishuConfig, logger?: { warn?: (...args: unknown[]) => void }): void {

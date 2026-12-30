@@ -13,7 +13,19 @@ import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { constants as fsConstants } from "node:fs";
 import { copyFile, readFile } from "node:fs/promises";
 import { basename, isAbsolute, join } from "node:path";
-import { readOutboundFile } from "./files.js";
+import { readDeliverableFile, readOutboundFile } from "./files.js";
+import { collectPresentedFiles } from "./deliverables.js";
+import {
+  actionCardPlan,
+  omitActionCardBlocks,
+  stripActionCardBlocks,
+  type ActionCardDecision,
+  type ActionCardLabel,
+  type ActionCardPlan,
+  type ActionCardProposal,
+  type ActionCardResult,
+  type ActionCardsLike,
+} from "./action-cards.js";
 import type { Context } from "@deepseek-ai/cordis";
 import { SessionId, type Session, type SessionEvent, type SessionStore } from "@deepseek-ai/dsh-session";
 // `todo/write` and its `TodoItem` payload are declared by the todo tool, not by
@@ -59,6 +71,14 @@ import {
   type QueuedMessage,
 } from "./mirror-lock.js";
 import { formatRemindAt, parseRemindTime, type ReminderStore } from "./scheduler.js";
+import type { TeamRole, TeamStore } from "./team.js";
+import {
+  firstWorkspaceDirectory,
+  workspaceDirectory,
+  workspaceRows,
+  type WorkspaceLike,
+  type WorkspaceRegistryLike,
+} from "./workspace-path.js";
 
 export interface ConnectConfig {
   /** Agent preset id composed into each session; `undefined` = roster default. */
@@ -108,6 +128,18 @@ export interface ConnectConfig {
   /** Test-only: lift the 30 s floor on `autoResumeIntervalMs`. Never set in production. */
   allowShortResumeInterval?: boolean;
   /**
+   * Opt-in team mode. Configured `allowUsers` become owners; invited users are
+   * persisted in `team.json` and allowed by the connect service. Off by default
+   * so the original "empty allowUsers = everyone allowed" behaviour is intact.
+   */
+  teamMode?: boolean;
+  /**
+   * Group conversation granularity. `shared` keeps the historical chat-scoped
+   * session; `per-user` gives each sender their own DSH session and binding
+   * within the same group (key suffix `:thread=user=<senderKey>`).
+   */
+  groupSessionMode?: "shared" | "per-user";
+  /**
    * How long a streaming card can be trusted to still exist (ms).
    *
    * Not user configuration — it is Feishu's ten-minute card lifetime. It lives here only so
@@ -126,7 +158,7 @@ export interface ResolvedConnectConfig {
   allowUsers: string[];
   allowChats: string[];
   /** Resolved per-channel access control; a missing channel falls back to the two above. */
-  channelAccess: Record<string, { allowUsers: string[]; allowChats: string[] }>;
+  channelAccess: Record<string, { allowUsers?: string[]; allowChats?: string[] }>;
   stateDir?: string;
   autoMirror: boolean;
   streamHeartbeatMs: number;
@@ -144,6 +176,8 @@ export interface ResolvedConnectConfig {
   autoResume: boolean;
   /** How long to wait between automatic resume attempts. Defaults to two minutes. */
   autoResumeIntervalMs: number;
+  teamMode: boolean;
+  groupSessionMode: "shared" | "per-user";
   /**
    * Test-only: skip the 30 s minimum on `autoResumeIntervalMs`.
    *
@@ -169,8 +203,8 @@ export interface ResolvedConnectConfig {
  * and a stray `null` in a hand-edited list would otherwise become a list entry
  * that can never match a sender.
  */
-function collectChannelAccess(config: ConnectConfig): Record<string, { allowUsers: string[]; allowChats: string[] }> {
-  const out: Record<string, { allowUsers: string[]; allowChats: string[] }> = {};
+function collectChannelAccess(config: ConnectConfig): Record<string, { allowUsers?: string[]; allowChats?: string[] }> {
+  const out: Record<string, { allowUsers?: string[]; allowChats?: string[] }> = {};
   const strings = (value: unknown): string[] | undefined =>
     Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : undefined;
   for (const [channel, block] of Object.entries(config)) {
@@ -179,7 +213,13 @@ function collectChannelAccess(config: ConnectConfig): Record<string, { allowUser
     const allowUsers = strings(entry.allowUsers);
     const allowChats = strings(entry.allowChats);
     if (allowUsers === undefined && allowChats === undefined) continue;
-    out[channel] = { allowUsers: allowUsers ?? [], allowChats: allowChats ?? [] };
+    // Preserve which key was actually declared. Turning an absent key into []
+    // makes that channel opt out of the top-level fallback independently for
+    // users and chats (e.g. feishu.allowChats must not erase global allowUsers).
+    out[channel] = {
+      ...(allowUsers === undefined ? {} : { allowUsers }),
+      ...(allowChats === undefined ? {} : { allowChats }),
+    };
   }
   return out;
 }
@@ -187,7 +227,7 @@ function collectChannelAccess(config: ConnectConfig): Record<string, { allowUser
 export function resolveConnectConfig(config: ConnectConfig): ResolvedConnectConfig {
   return {
     agentPreset: config.agentPreset,
-    workDir: config.workDir,
+    workDir: typeof config.workDir === "string" && config.workDir.trim() !== "" ? config.workDir : undefined,
     workspaces: config.workspaces ?? [],
     visionModel: config.visionModel,
     language: config.language ?? "zh",
@@ -215,6 +255,8 @@ export function resolveConnectConfig(config: ConnectConfig): ResolvedConnectConf
     // Off unless asked for: a silent retry of a failed run is a silent charge on a metered
     // model, so enabling it has to be a deliberate act.
     autoResume: config.autoResume ?? false,
+    teamMode: config.teamMode ?? false,
+    groupSessionMode: config.groupSessionMode === "per-user" ? "per-user" : "shared",
     // Clamped to at least 30s. A tiny interval would turn a hard-down provider into a
     // request loop, which is the opposite of what a flaky-network retry is for. The clamp is
     // lifted only for tests, which cannot otherwise wait out a 30 s interval.
@@ -395,6 +437,8 @@ export class AgentRunner implements MenuHost {
    */
   private drivingAgentId?: string;
   private turn?: ActiveTurn;
+  /** Files declared by DSH 0.4's `present` tool during the current turn (path → descriptor). */
+  private readonly presentedFiles = new Map<string, { path: string; description?: string }>();
   workDir: string;
   language: Language;
   notifyLevel: NotifyLevel;
@@ -427,6 +471,8 @@ export class AgentRunner implements MenuHost {
     private readonly requeue?: (msg: InboundMessage) => void,
     /** Persistent chat-level reminders (`/remind`), wired by ConnectService. */
     private readonly reminders?: ReminderStore,
+    /** Durable team membership, invitations and usage (created by ConnectService). */
+    readonly team?: TeamStore,
   ) {
     this.workDir = config.workDir ?? this.resolveDefaultWorkDir();
     // A per-chat language override (set via the settings menu) wins over config.
@@ -461,11 +507,8 @@ export class AgentRunner implements MenuHost {
 
   /** Prefer the user's first DSH workspace over the process cwd as default. */
   private resolveDefaultWorkDir(): string {
-    const registry = this.ctx.get("workspaceRegistry") as
-      | { list?: () => readonly { path: string }[] }
-      | undefined;
-    const first = registry?.list?.()[0];
-    return first?.path ?? process.cwd();
+    const registry = this.ctx.get("workspaceRegistry") as WorkspaceRegistryLike | undefined;
+    return firstWorkspaceDirectory(registry) ?? process.cwd();
   }
 
   /**
@@ -526,6 +569,15 @@ export class AgentRunner implements MenuHost {
     if (turn === undefined) return;
     if (this.agent === undefined || session.id !== this.agent.id) return;
     if (event.seq < turn.firstSeq) return;
+    // Capture a `present` declaration live as well as from the final read:
+    // auto-compaction after the turn can shadow earlier events in the log.
+    if ((event as { type: string }).type === "deliverables/presented") {
+      for (const file of collectPresentedFiles([event], turn.firstSeq)) {
+        const resolved = isAbsolute(file.path) ? file.path : join(this.workDir, file.path);
+        this.presentedFiles.set(resolved, { ...file, path: resolved });
+      }
+      return;
+    }
 
     // Track context usage while the turn runs so we can nudge the user to
     // compact before the window fills up (deduped to one nudge per turn).
@@ -826,6 +878,10 @@ export class AgentRunner implements MenuHost {
     return {
       chatKey: this.chatKey,
       chatType: this.chatType,
+      // Adapters use this to bind a prompt to the member being answered. It is
+      // required in per-user groups and for detached action-card prompts, whose
+      // async continuation is no longer inside the inbound handler's context.
+      senderKey: msg.senderKey,
       ...(msg.replyRef === undefined ? {} : { replyRef: msg.replyRef }),
     };
   }
@@ -905,6 +961,23 @@ export class AgentRunner implements MenuHost {
   }
 
   private async runTurn(msg: InboundMessage): Promise<void> {
+    // A sender can be removed while their message is already in this queue.
+    // Membership is checked again at the turn boundary, not only on arrival.
+    if (this.config.teamMode && this.effectiveTeamRole(msg.senderKey) === undefined) return;
+    // Daily quota is enforced at turn boundaries: token use is only known after
+    // a turn settles, so the turn that crosses the limit completes and the next
+    // one is refused. Configured owners are exempt even if they once had a
+    // member record with a daily limit.
+    const quota = this.config.teamMode && this.effectiveTeamRole(msg.senderKey) !== "owner"
+      ? this.team?.checkQuota(this.channel, msg.senderKey)
+      : undefined;
+    if (quota?.exceeded && quota.limit !== undefined) {
+      await this.adapter
+        .sendText(this.target(msg), this.t.teamQuotaExceeded(this.teamTokenText(quota.used), this.teamTokenText(quota.limit)))
+        .catch(() => undefined);
+      return;
+    }
+    this.presentedFiles.clear();
     // The mutual-exclusion lock arbitrates between the Feishu side and the Web
     // mirror of the *same* session. Channels without a mirror (Telegram /
     // DingTalk) must not be classified as "web" and must not take part in the
@@ -934,6 +1007,7 @@ export class AgentRunner implements MenuHost {
       return;
     }
 
+    let usageRecorded = false;
     try {
       // Acknowledge before the (possibly slow) agent spin-up — and say which of the two things
       // actually happened: this turn STARTS the message, or the message had been WAITING and is
@@ -956,15 +1030,59 @@ export class AgentRunner implements MenuHost {
 
       const agent = await this.ensureAgent(msg);
       this.drivingAgentId = String(agent.id);
+      // DSH 0.4 action cards are admitted by the Host projection, not by our
+      // own re-parsing of the fenced block. Snapshot the open cards before the
+      // turn and offer only proposals this turn newly added.
+      const actionCards = this.actionCardsService();
+      let actionCardsBefore: Set<string> | undefined;
+      if (actionCards !== undefined) {
+        try {
+          actionCardsBefore = new Set(Object.keys(actionCards.view(agent.session).proposals));
+        } catch (error) {
+          this.log(`connect: could not read action cards before turn: ${String(error)}`);
+        }
+      }
       let outcome = await this.driveAgent(agent, msg);
       outcome = await this.resumeIfTransient(msg, agent, outcome);
+      // Record every settled turn (successful or not): failed turns can still
+      // consume tokens, and the quota/usage reports must not hide that spend.
+      if (this.config.teamMode) {
+        this.team?.recordUsage(this.channel, msg.senderKey, {
+          inputTokens: outcome.inputTokens,
+          outputTokens: outcome.outputTokens,
+          cacheReadTokens: outcome.cacheReadTokens,
+        });
+        usageRecorded = true;
+      }
       // An old turn finishing must never overwrite a replacement session's
       // owner. Match live state even for bindings without an update() method.
       const latest = this.bindings.get(this.channel, this.chatKey);
       if (latest?.sessionId === agent.id && latest.ownerKey === msg.senderKey) this.touchBinding(msg);
 
+      let newActionCards: ActionCardProposal[] = [];
+      let actionCardDecisions: Readonly<Record<string, ActionCardDecision>> = {};
+      if (actionCards !== undefined && actionCardsBefore !== undefined) {
+        try {
+          const view = actionCards.view(agent.session);
+          newActionCards = Object.values(view.proposals).filter((proposal) => !actionCardsBefore.has(proposal.cardId));
+          actionCardDecisions = view.decisions;
+        } catch (error) {
+          this.log(`connect: could not read action cards after turn: ${String(error)}`);
+        }
+      }
+      if (newActionCards.length > 0) {
+        // The fenced block is model-facing submission data, like the Web
+        // client's hidden fence; the chat gets the card + readable answer only.
+        const cleaned = stripActionCardBlocks(outcome.text);
+        if (cleaned !== outcome.text) outcome = { ...outcome, text: cleaned };
+      }
+
       // Task-end stats: model, tokens, elapsed, and a compaction suggestion.
       await this.sendTurnStats(msg, outcome);
+      // DSH 0.4's `present` tool declares files as durable deliverables. The
+      // declaration is the permission: hand those same files to the chat.
+      await this.deliverPresentedFiles(msg);
+      this.offerActionCards(agent, msg, newActionCards, actionCardDecisions);
 
       // Release lock after task completion
       if (usesLock) await this.releaseLock();
@@ -973,6 +1091,23 @@ export class AgentRunner implements MenuHost {
         await this.sendSummary(msg, outcome);
       }
     } catch (error) {
+      // A transport/delivery exception can occur after the model has already
+      // consumed tokens. Reflect the committed turn events before reporting the
+      // failure, otherwise repeated failed deliveries would be invisible to
+      // /usage and could bypass a member's daily budget.
+      if (this.config.teamMode && !usageRecorded && this.turn !== undefined && this.agent !== undefined) {
+        try {
+          const spent = summarizeTurn(await this.agent.session.readEvents(), this.turn.firstSeq);
+          this.team?.recordUsage(this.channel, msg.senderKey, {
+            inputTokens: spent.inputTokens,
+            outputTokens: spent.outputTokens,
+            cacheReadTokens: spent.cacheReadTokens,
+          });
+        } catch (usageError) {
+          this.log(`connect: could not reconcile failed-turn usage: ${String(usageError)}`);
+        }
+      }
+      this.turn = undefined;
       // Release lock even on error
       if (usesLock) await this.releaseLock();
 
@@ -1103,11 +1238,31 @@ export class AgentRunner implements MenuHost {
    * sessions). Titles come from the binding record when known, otherwise from
    * the host's session title service. Sorted newest first.
    */
-  async collectWorkdirSessions(): Promise<{ sessionId: string; title: string }[]> {
+  /**
+   * Whether this caller may only see/switch sessions recorded in its own chat
+   * binding. A per-user group scope is a private conversation, and in team mode
+   * invited members are not admins merely because every session shares a work
+   * directory. Owners/admins and legacy users retain the workspace-wide list.
+   */
+  private sessionsAreScoped(senderKey: string | undefined): boolean {
+    if (this.chatKey.includes(":thread=user=")) return true;
+    if (!this.config.teamMode) return false;
+    return senderKey === undefined || !this.isTeamAdmin(senderKey);
+  }
+
+  async collectWorkdirSessions(senderKey?: string): Promise<{ sessionId: string; title: string }[]> {
     const binding = this.bindings.get(this.channel, this.chatKey);
     const byId = new Map<string, string>();
     for (const s of binding?.sessions ?? []) {
       if (sameDir(s.workDir, this.workDir)) byId.set(s.sessionId, s.title);
+    }
+    if (this.sessionsAreScoped(senderKey)) {
+      // Keep this binding's own history, but never expose workspace-wide ids:
+      // those belong to other chats/members and are not the caller's to resume.
+      const lastActive = new Map((binding?.sessions ?? []).map((s) => [s.sessionId, s.lastActiveAt]));
+      return [...byId.entries()]
+        .map(([sessionId, title]) => ({ sessionId, title }))
+        .sort((a, b) => (lastActive.get(b.sessionId) ?? 0) - (lastActive.get(a.sessionId) ?? 0));
     }
     for (const sessionId of await this.workspaceSessionIds(this.workDir)) {
       if (byId.has(sessionId)) continue;
@@ -1471,7 +1626,7 @@ export class AgentRunner implements MenuHost {
     };
     let streamPromise: Promise<void> | undefined;
     try {
-      streamPromise = this.adapter.streamText(this.target(msg), chunks);
+      streamPromise = this.adapter.streamText(this.target(msg), omitActionCardBlocks(chunks));
       agent.followup(await userMessage());
       await agent.whenIdle();
       await this.sessions.flush(agent.session);
@@ -1504,7 +1659,12 @@ export class AgentRunner implements MenuHost {
 
     // Compaction can replace a span committed within this turn. Keep the whole
     // snapshot so the summary follows the compacted surface, not shadowed nodes.
-    const outcome = summarizeTurn(await agent.session.readEvents(), firstSeq);
+    const events = await agent.session.readEvents();
+    const outcome = summarizeTurn(events, firstSeq);
+    for (const file of collectPresentedFiles(events, firstSeq)) {
+      const resolved = isAbsolute(file.path) ? file.path : join(this.workDir, file.path);
+      this.presentedFiles.set(resolved, { ...file, path: resolved });
+    }
     const text = outcome.text !== "" ? outcome.text : this.turn.lastText;
     this.turn = undefined;
     return { ...outcome, text };
@@ -2072,11 +2232,11 @@ export class AgentRunner implements MenuHost {
         break;
       }
       case "compact": {
-        await this.compact(target);
+        await this.compact(target, msg);
         break;
       }
       case "history": {
-        await this.showHistory(target, command.limit ?? 10);
+        await this.showHistory(target, command.limit ?? 10, msg.senderKey);
         break;
       }
       case "goals": {
@@ -2139,6 +2299,34 @@ export class AgentRunner implements MenuHost {
         await this.handleBroadcast(command.text, target, msg);
         break;
       }
+      case "invite": {
+        await this.handleInvite(command.admin, command.minutes, target, msg, command.invalid === true);
+        break;
+      }
+      case "members": {
+        await this.handleMembers(target, msg);
+        break;
+      }
+      case "kick": {
+        await this.handleKick(command.userKey, target, msg);
+        break;
+      }
+      case "role": {
+        await this.handleRole(command.userKey, command.role, target, msg);
+        break;
+      }
+      case "usage": {
+        await this.handleUsage(command.days, target, msg, command.invalid === true);
+        break;
+      }
+      case "quota": {
+        await this.handleQuota(command.arg, target, msg);
+        break;
+      }
+      case "doctor": {
+        await this.handleDoctor(target);
+        break;
+      }
       case "help": {
         await this.adapter.sendText(target, helpText(this.t));
         break;
@@ -2176,6 +2364,23 @@ export class AgentRunner implements MenuHost {
       await this.adapter.sendText(target, this.t.psNoActiveSession);
       return;
     }
+    if (this.config.teamMode && this.effectiveTeamRole(msg.senderKey) !== "owner") {
+      const quota = this.team?.checkQuota(this.channel, msg.senderKey);
+      if (quota?.exceeded && quota.limit !== undefined) {
+        await this.adapter.sendText(target, this.t.teamQuotaExceeded(this.teamTokenText(quota.used), this.teamTokenText(quota.limit))).catch(() => undefined);
+        return;
+      }
+    }
+    if (!this.running) {
+      // An idle `/ps` used to call steer() directly and start a turn outside
+      // runTurn: no quota boundary, no usage record, no turn stats. Treat it
+      // as the ordinary next message so all of those paths apply.
+      this.queue.push({ ...msg, text });
+      void this.drain();
+      return;
+    }
+    // Steering a turn already being driven stays inside that turn, whose
+    // final events are summarized and recorded by runTurn.
     const note = this.t.psAppendLabel(text);
     const content = await this.buildUserContent({ ...msg, text: note });
     agent.steer(createUserMessage({ content, source: { kind: "user" } }));
@@ -2258,23 +2463,471 @@ export class AgentRunner implements MenuHost {
   }
 
   /**
+   * Deliver files the agent declared with DSH 0.4's `present` tool. Declarations
+   * are per turn and deduplicated; channels without file support get the paths.
+   */
+  private async deliverPresentedFiles(msg: InboundMessage): Promise<void> {
+    if (this.presentedFiles.size === 0) return;
+    const files = [...this.presentedFiles.values()];
+    this.presentedFiles.clear();
+    const target = this.target(msg);
+    if (this.adapter.sendFile === undefined) {
+      const list = files.map((file) => `- ${file.path}${file.description === undefined ? "" : ` — ${file.description}`}`).join("\n");
+      await this.adapter.sendText(target, this.t.presentedFilesUnsupported(list)).catch(() => undefined);
+      return;
+    }
+    for (const file of files) {
+      const loaded = await readDeliverableFile(file.path, this.workDir, this.config.workspaces);
+      if ("error" in loaded) {
+        // Do not echo a rejected host path into a group chat; its basename is
+        // enough to tell the requester that the file was not uploaded.
+        const shown = loaded.error === "outside" ? basename(file.path) : file.path;
+        const detail = loaded.error === "too-large"
+          ? this.t.sendTooLarge(shown)
+          : loaded.error === "directory"
+            ? this.t.sendIsDir(shown)
+            : loaded.error === "outside"
+              ? this.t.sendOutside(shown)
+              : this.t.sendNotFound(shown);
+        await this.adapter.sendText(target, this.t.presentedFileFailed(shown, detail)).catch(() => undefined);
+        continue;
+      }
+      try {
+        await this.adapter.sendFile(target, loaded.data, { filename: loaded.filename });
+        await this.adapter.sendText(target, this.t.presentedFileSent(loaded.path, file.description)).catch(() => undefined);
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        await this.adapter.sendText(target, this.t.presentedFileFailed(file.path, truncate(detail))).catch(() => undefined);
+      }
+    }
+  }
+
+  /** Optional DSH 0.4 action-card service; absent in older or minimal hosts. */
+  private actionCardsService(): ActionCardsLike | undefined {
+    return this.ctx.get("actionCards") as ActionCardsLike | undefined;
+  }
+
+  private actionCardVerbLabel(label: ActionCardLabel): string {
+    switch (label) {
+      case "enable": return this.t.actionCardVerbEnable;
+      case "approve": return this.t.actionCardVerbApprove;
+      case "create": return this.t.actionCardVerbCreate;
+      case "retry": return this.t.actionCardVerbRetry;
+      case "undo": return this.t.actionCardVerbUndo;
+      case "restore": return this.t.actionCardVerbRestore;
+      case "cancel": return this.t.actionCardVerbCancel;
+    }
+  }
+
+  private actionCardResultText(title: string, result: ActionCardResult): string {
+    if (result.status === "accepted") return this.t.actionCardAccepted(title);
+    if (result.status === "refused") return this.t.actionCardRefused(title, result.reason);
+    if (result.status === "unconfirmed") return this.t.actionCardUnconfirmed(title, result.reason);
+    const settled = this.t.actionCardSettled(title, this.t.actionCardPhase(result.decision.phase));
+    return result.decision.data?.application === "restart-required"
+      ? `${settled}\n${this.t.actionCardRestartRequired}`
+      : settled;
+  }
+
+  /** Offer this turn's new action cards; unknown kinds stay informational. */
+  private offerActionCards(
+    agent: Agent,
+    msg: InboundMessage,
+    cards: readonly ActionCardProposal[],
+    decisions: Readonly<Record<string, ActionCardDecision>>,
+  ): void {
+    for (const card of cards) {
+      // Built-in cards enable plugins and create/install host pages (global
+      // Remote operations in DSH). An invited team member is not an admin of
+      // the host merely because they may chat with this agent.
+      if (this.config.teamMode && !this.isTeamAdmin(msg.senderKey)) {
+        void this.adapter
+          .sendText(this.taskTarget(msg), this.t.actionCardAdminOnly(card.title))
+          .catch(() => undefined);
+        continue;
+      }
+      const plan = actionCardPlan(card, decisions[card.cardId]);
+      if (plan === undefined) {
+        void this.adapter
+          .sendText(this.taskTarget(msg), this.t.actionCardWebOnly(card.title, card.brief))
+          .catch(() => undefined);
+        continue;
+      }
+      void this.askActionCard(agent, msg, card, plan).catch((error) => {
+        this.log(`connect: action card ${card.cardId} failed: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    }
+  }
+
+  /**
+   * Ask for the one safe action chat can offer. This runs detached from the
+   * turn drain: waiting for a tap must not block the next message in the queue.
+   */
+  private async askActionCard(
+    agent: Agent,
+    msg: InboundMessage,
+    card: ActionCardProposal,
+    plan: ActionCardPlan,
+  ): Promise<void> {
+    const service = this.actionCardsService();
+    if (service === undefined) return;
+    const options = [{ id: "action:run", label: this.actionCardVerbLabel(plan.label) }];
+    if (plan.canDismiss) options.push({ id: "action:dismiss", label: this.t.actionCardDismiss });
+    const target = this.taskTarget(msg);
+    const prompt = {
+      title: card.title,
+      description: card.brief,
+      options,
+      ownerKey: msg.senderKey,
+      columnsPerRow: 2,
+      footer: this.t.actionCardFooter,
+    };
+    let picked: { choice: string | undefined; messageId?: string };
+    let messageId: string | undefined;
+    for (;;) {
+      try {
+        picked = await this.adapter.promptChoice(
+          target,
+          prompt,
+          messageId,
+          undefined,
+          undefined,
+          { id: `action-card:${card.cardId}`, senderKey: msg.senderKey },
+        );
+      } catch (error) {
+        this.log(`connect: action card prompt failed: ${error instanceof Error ? error.message : String(error)}`);
+        return;
+      }
+      if (picked.choice === "revive") {
+        // Feishu expiry settles promptChoice with the explicit revive request.
+        // It asks to redraw the same card; it is not an answer or dismissal.
+        if (picked.messageId !== undefined && picked.messageId !== "") messageId = picked.messageId;
+        continue;
+      }
+      break;
+    }
+    if (picked.choice === undefined) return;
+    let result: ActionCardResult;
+    try {
+      if (picked.choice === "action:run") {
+        result = await service.act(agent, card.cardId, plan.verb, plan.payload);
+      } else if (picked.choice === "action:dismiss") {
+        result = await service.act(agent, card.cardId, "dismiss");
+      } else {
+        // Unknown adapter choice strings must never fall through to dismiss.
+        this.log(`connect: unexpected action-card choice ${JSON.stringify(picked.choice)}`);
+        return;
+      }
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      await this.adapter.sendText(this.taskTarget(msg), this.t.actionCardFailed(card.title, truncate(detail))).catch(() => undefined);
+      return;
+    }
+    await this.adapter.sendText(this.taskTarget(msg), this.actionCardResultText(card.title, result)).catch(() => undefined);
+  }
+
+  /**
    * `/broadcast <text>` — admins push a message to every bound chat.
    * Admin gating lives in the connect service (allowUsers).
    */
   private async handleBroadcast(text: string, target: OutboundTarget, msg: InboundMessage): Promise<void> {
     const service = this.ctx.get("connect") as
-      | { broadcast?(senderKey: string, markdown: string): Promise<{ ok: boolean; reason?: "disabled" | "not-admin"; count?: number }> }
+      | { broadcast?(senderKey: string, markdown: string, channel?: string): Promise<{ ok: boolean; reason?: "disabled" | "not-admin"; count?: number }> }
       | undefined;
     if (service?.broadcast === undefined) {
       await this.adapter.sendText(target, this.t.broadcastUnsupported);
       return;
     }
-    const result = await service.broadcast(msg.senderKey, text);
+    const result = await service.broadcast(msg.senderKey, text, this.channel);
     if (!result.ok) {
       await this.adapter.sendText(target, result.reason === "disabled" ? this.t.broadcastDisabled : this.t.broadcastNotAdmin);
       return;
     }
     await this.adapter.sendText(target, this.t.broadcastSent(result.count ?? 0));
+  }
+
+  /** Configured static admins for this channel — the owners in team mode. */
+  private staticOwnerKeys(): string[] {
+    return this.config.channelAccess[this.channel]?.allowUsers ?? this.config.allowUsers;
+  }
+
+  /** `owner` is configured, `admin` / `member` come from the invite store. */
+  private effectiveTeamRole(senderKey: string): "owner" | TeamRole | undefined {
+    if (!this.config.teamMode) return undefined;
+    if (this.staticOwnerKeys().includes(senderKey)) return "owner";
+    return this.team?.member(this.channel, senderKey)?.role;
+  }
+
+  private isTeamAdmin(senderKey: string): boolean {
+    const role = this.effectiveTeamRole(senderKey);
+    return role === "owner" || role === "admin";
+  }
+
+  private teamRoleLabel(role: "owner" | TeamRole): string {
+    return role === "owner" ? this.t.teamRoleOwner : role === "admin" ? this.t.teamRoleAdmin : this.t.teamRoleMember;
+  }
+
+  private teamTokenText(tokens: number): string {
+    return fmtTokens(tokens);
+  }
+
+  /** `/invite [minutes]` / `/invite-admin [minutes]` — issue a single-use code. */
+  private async handleInvite(admin: boolean, minutes: number | undefined, target: OutboundTarget, msg: InboundMessage, invalid = false): Promise<void> {
+    if (invalid || (minutes !== undefined && (!Number.isSafeInteger(minutes) || minutes <= 0))) {
+      await this.adapter.sendText(target, this.t.teamInviteUsage);
+      return;
+    }
+    if (!this.config.teamMode) {
+      await this.adapter.sendText(target, this.t.teamDisabled);
+      return;
+    }
+    if (this.team === undefined) {
+      await this.adapter.sendText(target, this.t.teamUnavailable);
+      return;
+    }
+    const role = this.effectiveTeamRole(msg.senderKey);
+    if (admin ? role !== "owner" : role !== "owner" && role !== "admin") {
+      await this.adapter.sendText(target, admin ? this.t.teamOwnerOnly : this.t.teamAdminOnly);
+      return;
+    }
+    const ttlMin = Math.min(7 * 24 * 60, Math.max(1, Math.round(minutes ?? 30)));
+    const created = this.team.createInvite({
+      channel: this.channel,
+      role: admin ? "admin" : "member",
+      createdBy: msg.senderKey,
+      ttlMs: ttlMin * 60_000,
+    });
+    if (created === undefined) {
+      await this.adapter.sendText(target, this.t.teamInviteFailed);
+      return;
+    }
+    await this.adapter.sendText(
+      target,
+      this.t.teamInviteCreated(created.code, ttlMin, this.teamRoleLabel(created.role))
+        + (created.persisted ? "" : `\n${this.t.teamNotPersisted}`),
+    );
+  }
+
+  /**
+   * `/members` — configured owners plus invited admins and members. Only team
+   * admins see token usage; an ordinary member gets the roster and roles.
+   */
+  private async handleMembers(target: OutboundTarget, msg: InboundMessage): Promise<void> {
+    if (!this.config.teamMode || this.team === undefined) {
+      await this.adapter.sendText(target, this.config.teamMode ? this.t.teamUnavailable : this.t.teamDisabled);
+      return;
+    }
+    const owners = [...new Set(this.staticOwnerKeys())].filter((user) => user !== "");
+    const dynamic = this.team.membersFor(this.channel).filter((member) => !owners.includes(member.userKey));
+    const admin = this.isTeamAdmin(msg.senderKey);
+    const lines: string[] = [];
+    for (const user of owners) {
+      if (!admin) {
+        lines.push(this.t.teamMemberLineRoster(this.t.teamRoleOwner, user));
+        continue;
+      }
+      const totals = this.team.usageFor(this.channel, user);
+      lines.push(
+        this.t.teamMemberLine(
+          this.t.teamRoleOwner,
+          user,
+          this.teamTokenText(totals.inputTokens + totals.outputTokens),
+          totals.turns,
+          totals.dailyTokenLimit === undefined ? undefined : this.teamTokenText(totals.dailyTokenLimit),
+        ),
+      );
+    }
+    for (const member of dynamic) {
+      if (!admin) {
+        lines.push(this.t.teamMemberLineRoster(this.teamRoleLabel(member.role), member.userKey));
+        continue;
+      }
+      const totals = this.team.usageFor(this.channel, member.userKey);
+      lines.push(
+        this.t.teamMemberLine(
+          this.teamRoleLabel(member.role),
+          member.userKey,
+          this.teamTokenText(totals.inputTokens + totals.outputTokens),
+          totals.turns,
+          member.dailyTokenLimit === undefined ? undefined : this.teamTokenText(member.dailyTokenLimit),
+        ),
+      );
+    }
+    await this.adapter.sendText(
+      target,
+      lines.length === 0 ? this.t.teamMembersEmpty : `${this.t.teamMembersHeader(owners.length + dynamic.length)}\n${lines.join("\n")}`,
+    );
+  }
+
+  /** `/kick <user>` — remove an invited member. Configured owners stay. */
+  private async handleKick(userKeyRaw: string, target: OutboundTarget, msg: InboundMessage): Promise<void> {
+    if (!this.config.teamMode || this.team === undefined) {
+      await this.adapter.sendText(target, this.config.teamMode ? this.t.teamUnavailable : this.t.teamDisabled);
+      return;
+    }
+    if (this.effectiveTeamRole(msg.senderKey) !== "owner") {
+      await this.adapter.sendText(target, this.t.teamOwnerOnly);
+      return;
+    }
+    const userKey = userKeyRaw.trim();
+    if (userKey === "") {
+      await this.adapter.sendText(target, this.t.teamKickUsage);
+      return;
+    }
+    if (this.staticOwnerKeys().includes(userKey)) {
+      await this.adapter.sendText(target, this.t.teamConfigOwned(userKey));
+      return;
+    }
+    const removed = this.team.removeMember(this.channel, userKey);
+    if (!removed.ok) {
+      await this.adapter.sendText(target, this.t.teamNotMember(userKey));
+      return;
+    }
+    await this.adapter.sendText(target, this.t.teamKicked(userKey) + (removed.persisted ? "" : `\n${this.t.teamNotPersisted}`));
+  }
+
+  /** `/role <user> admin|member` — invite-store roles only; owners are configured. */
+  private async handleRole(userKeyRaw: string, roleRaw: string, target: OutboundTarget, msg: InboundMessage): Promise<void> {
+    if (!this.config.teamMode || this.team === undefined) {
+      await this.adapter.sendText(target, this.config.teamMode ? this.t.teamUnavailable : this.t.teamDisabled);
+      return;
+    }
+    if (this.effectiveTeamRole(msg.senderKey) !== "owner") {
+      await this.adapter.sendText(target, this.t.teamOwnerOnly);
+      return;
+    }
+    const userKey = userKeyRaw.trim();
+    const role = roleRaw.trim().toLowerCase();
+    if (userKey === "" || (role !== "admin" && role !== "member")) {
+      await this.adapter.sendText(target, this.t.teamRoleUsage);
+      return;
+    }
+    if (this.staticOwnerKeys().includes(userKey)) {
+      await this.adapter.sendText(target, this.t.teamConfigOwned(userKey));
+      return;
+    }
+    const changed = this.team.setRole(this.channel, userKey, role);
+    if (!changed.ok) {
+      await this.adapter.sendText(target, this.t.teamNotMember(userKey));
+      return;
+    }
+    await this.adapter.sendText(
+      target,
+      this.t.teamRoleChanged(userKey, this.teamRoleLabel(role)) + (changed.persisted ? "" : `\n${this.t.teamNotPersisted}`),
+    );
+  }
+
+  /** `/usage [days]` — admins see the whole channel; members see only themselves. */
+  private async handleUsage(daysArg: number | undefined, target: OutboundTarget, msg: InboundMessage, invalid = false): Promise<void> {
+    if (invalid || (daysArg !== undefined && (!Number.isSafeInteger(daysArg) || daysArg < 1 || daysArg > 90))) {
+      await this.adapter.sendText(target, this.t.teamUsageUsage);
+      return;
+    }
+    if (!this.config.teamMode || this.team === undefined) {
+      await this.adapter.sendText(target, this.config.teamMode ? this.t.teamUnavailable : this.t.teamDisabled);
+      return;
+    }
+    const days = daysArg ?? 1;
+    const admin = this.isTeamAdmin(msg.senderKey);
+    const rows = this.team.usageSummary(this.channel, days, admin ? undefined : msg.senderKey);
+    if (rows.length === 0) {
+      await this.adapter.sendText(target, this.t.teamUsageEmpty(days));
+      return;
+    }
+    const lines = rows.map((row) =>
+      this.t.teamUsageLine(
+        row.userKey,
+        this.teamTokenText(row.inputTokens + row.outputTokens),
+        row.turns,
+        row.dailyTokenLimit === undefined ? undefined : this.teamTokenText(row.dailyTokenLimit),
+      ),
+    );
+    await this.adapter.sendText(target, `${this.t.teamUsageHeader(days, rows.length)}\n${lines.join("\n")}`);
+  }
+
+  /**
+   * `/quota` — show own quota; `/quota <user>` shows one; `/quota <user> <n|off>`
+   * sets a daily token limit (admins/owners only).
+   */
+  private async handleQuota(arg: string, target: OutboundTarget, msg: InboundMessage): Promise<void> {
+    if (!this.config.teamMode || this.team === undefined) {
+      await this.adapter.sendText(target, this.config.teamMode ? this.t.teamUnavailable : this.t.teamDisabled);
+      return;
+    }
+    const parts = arg.trim().split(/\s+/).filter((part) => part !== "");
+    const describe = (userKey: string): string => {
+      const totals = this.team!.usageFor(this.channel, userKey);
+      return this.t.teamQuotaLine(
+        userKey,
+        this.teamTokenText(totals.inputTokens + totals.outputTokens),
+        totals.turns,
+        totals.dailyTokenLimit === undefined ? undefined : this.teamTokenText(totals.dailyTokenLimit),
+      );
+    };
+    if (parts.length === 0) {
+      await this.adapter.sendText(target, describe(msg.senderKey));
+      return;
+    }
+    if (parts.length === 1) {
+      if (parts[0] !== msg.senderKey && !this.isTeamAdmin(msg.senderKey)) {
+        await this.adapter.sendText(target, this.t.teamAdminOnly);
+        return;
+      }
+      await this.adapter.sendText(target, describe(parts[0]));
+      return;
+    }
+    if (parts.length !== 2) {
+      await this.adapter.sendText(target, this.t.teamQuotaUsage);
+      return;
+    }
+    if (!this.isTeamAdmin(msg.senderKey)) {
+      await this.adapter.sendText(target, this.t.teamAdminOnly);
+      return;
+    }
+    const [userKey, rawLimit] = parts;
+    let limit: number | undefined;
+    if (rawLimit.toLowerCase() === "off" || rawLimit === "0") {
+      limit = undefined;
+    } else if (/^\d+$/.test(rawLimit) && Number.isSafeInteger(Number(rawLimit)) && Number(rawLimit) > 0) {
+      limit = Number(rawLimit);
+    } else {
+      await this.adapter.sendText(target, this.t.teamQuotaUsage);
+      return;
+    }
+    if (this.staticOwnerKeys().includes(userKey)) {
+      await this.adapter.sendText(target, this.t.teamOwnerNoQuota(userKey));
+      return;
+    }
+    const limited = this.team.setDailyTokenLimit(this.channel, userKey, limit);
+    if (!limited.ok) {
+      await this.adapter.sendText(target, this.t.teamNotMember(userKey));
+      return;
+    }
+    await this.adapter.sendText(
+      target,
+      (limit === undefined ? this.t.teamQuotaCleared(userKey) : this.t.teamQuotaSet(userKey, this.teamTokenText(limit)))
+        + (limited.persisted ? "" : `\n${this.t.teamNotPersisted}`),
+    );
+  }
+
+  /** `/doctor` — run the same checks the settings pane's connect health button uses. */
+  private async handleDoctor(target: OutboundTarget): Promise<void> {
+    const service = this.ctx.get("connect") as { doctor?: (workDir?: string) => Promise<import("./doctor.js").DoctorReport> } | undefined;
+    if (typeof service?.doctor !== "function") {
+      await this.adapter.sendText(target, this.t.doctorUnavailable);
+      return;
+    }
+    try {
+      // Check this chat's actual working directory (which `/dir` can change),
+      // not an unrelated global default workspace.
+      const report = await service.doctor(this.workDir);
+      const lines = [this.t.doctorHeader, ...report.checks.map((check) => this.t.doctorLine(check))];
+      const failed = report.checks.filter((check) => check.status === "fail").length;
+      lines.push(failed === 0 ? this.t.doctorSummaryOk : this.t.doctorSummaryProblems(failed));
+      await this.adapter.sendText(target, lines.join("\n"));
+    } catch (error) {
+      await this.adapter.sendText(target, this.t.doctorUnavailable);
+    }
   }
 
   private recordSession(sessionId: string, title: string, ownerKey: string): void {
@@ -2380,13 +3033,19 @@ export class AgentRunner implements MenuHost {
     });
   }
 
-  async switchTo(sessionId: string, ownerKey: string): Promise<void> {
+  async switchTo(sessionId: string, ownerKey: string): Promise<boolean> {
     const binding = this.bindings.get(this.channel, this.chatKey);
-    if (binding === undefined) return;
+    if (binding === undefined) return false;
+    const ownHistory = binding.sessionId === sessionId || (binding.sessions ?? []).some((s) => s.sessionId === sessionId);
+    if (!ownHistory) {
+      // A forged/stale menu selection must not hand a member a session outside
+      // its own chat scope, nor let a legacy owner resume an unknown id.
+      if (this.sessionsAreScoped(ownerKey) || !(await this.workspaceSessionIds(this.workDir)).includes(sessionId)) return false;
+    }
     await this.disposeAgent();
     const latest = this.bindings.get(this.channel, this.chatKey);
-    if (!this.bindingStillAt(binding)) return;
-    if (latest === undefined) return;
+    if (!this.bindingStillAt(binding)) return false;
+    if (latest === undefined) return false;
     const sessions = latest.sessions.map((s) => (s.sessionId === sessionId ? { ...s, lastActiveAt: Date.now() } : s));
     // The mirror follows the active session: clear the stale mapping and let
     // `autoCreateWebMirror` re-create it for the newly selected session.
@@ -2401,13 +3060,12 @@ export class AgentRunner implements MenuHost {
       ownerKey,
       lastActiveAt: Date.now(),
     });
+    return true;
   }
 
   listWorkspaces(): { path: string; title: string }[] {
     return listWorkspaces({
-      registry: this.ctx.get("workspaceRegistry") as
-        | { list?: () => readonly { path: string; title: string }[] }
-        | undefined,
+      registry: this.ctx.get("workspaceRegistry") as WorkspaceRegistryLike | undefined,
       workDir: this.workDir,
       currentDirLabel: this.t.currentDir,
       workspaces: this.config.workspaces,
@@ -2795,7 +3453,7 @@ export class AgentRunner implements MenuHost {
       return;
     }
     const registry = this.ctx.get("workspaceRegistry") as
-      | { create?: (path: string, title?: string) => Promise<{ title: string; path: string }> }
+      | (WorkspaceRegistryLike & { create?: (path: string, title?: string) => Promise<WorkspaceLike> })
       | undefined;
     if (registry?.create === undefined) {
       await this.adapter.sendText(target, this.t.workspaceServiceUnavailable);
@@ -2803,7 +3461,7 @@ export class AgentRunner implements MenuHost {
     }
     try {
       const ws = await registry.create(path);
-      await this.adapter.sendText(target, this.t.workspaceCreated(ws.title, ws.path));
+      await this.adapter.sendText(target, this.t.workspaceCreated(ws.title ?? path, workspaceDirectory(registry, ws)));
     } catch (error) {
       await this.adapter.sendText(target, this.t.createFailed(error instanceof Error ? error.message : String(error)));
     }
@@ -2920,7 +3578,14 @@ export class AgentRunner implements MenuHost {
   private lastContextWindow?: number;
   private lastContextAgentId?: string;
 
-  async compact(target: OutboundTarget): Promise<void> {
+  async compact(target: OutboundTarget, msg?: InboundMessage): Promise<void> {
+    if (msg !== undefined && this.config.teamMode && this.effectiveTeamRole(msg.senderKey) !== "owner") {
+      const quota = this.team?.checkQuota(this.channel, msg.senderKey);
+      if (quota?.exceeded && quota.limit !== undefined) {
+        await this.adapter.sendText(target, this.t.teamQuotaExceeded(this.teamTokenText(quota.used), this.teamTokenText(quota.limit))).catch(() => undefined);
+        return;
+      }
+    }
     const agent = this.agent;
     if (agent === undefined) {
       await this.adapter.sendText(target, this.t.noActiveSessionCompact);
@@ -2932,6 +3597,7 @@ export class AgentRunner implements MenuHost {
     }
     const controller = new AbortController();
     this.activeCompaction = controller;
+    const usageBefore = msg !== undefined && this.config.teamMode ? agent.session.seq : undefined;
     let sentFinal = false;
     try {
       // Compaction can take a while — tell the user it started, then report the outcome.
@@ -2960,15 +3626,30 @@ export class AgentRunner implements MenuHost {
       if (!sentFinal) await this.adapter.sendText(target, this.t.compactFailed(truncate(msg)));
     } finally {
       if (this.activeCompaction === controller) this.activeCompaction = undefined;
+      if (usageBefore !== undefined && msg !== undefined) {
+        try {
+          // Compaction is model-assisted maintenance, not an ordinary user turn:
+          // count its tokens against the daily budget without adding a turn.
+          const spent = summarizeTurn(await agent.session.readEvents(), usageBefore);
+          this.team?.recordUsage(this.channel, msg.senderKey, {
+            inputTokens: spent.inputTokens,
+            outputTokens: spent.outputTokens,
+            cacheReadTokens: spent.cacheReadTokens,
+            countTurn: false,
+          });
+        } catch (error) {
+          this.log(`connect: could not record compaction usage: ${String(error)}`);
+        }
+      }
     }
   }
 
-  async showHistory(target: OutboundTarget, limit: number): Promise<void> {
+  async showHistory(target: OutboundTarget, limit: number, senderKey?: string): Promise<void> {
     const agent = this.agent;
     if (agent === undefined) {
       // No live agent: there may still be historical sessions for the current
       // work directory. List them instead of a bare "no active session".
-      const sessions = await this.collectWorkdirSessions();
+      const sessions = await this.collectWorkdirSessions(senderKey);
       if (sessions.length === 0) {
         await this.adapter.sendText(target, this.t.noSessionsInWorkdir(this.workDir));
         return;
@@ -3069,10 +3750,8 @@ export class AgentRunner implements MenuHost {
   }
 
   private async showAllWorkspaces(target: OutboundTarget): Promise<void> {
-    const registry = this.ctx.get("workspaceRegistry") as
-      | { list?: () => readonly { path: string; title: string; sessionIds?: readonly unknown[] }[] }
-      | undefined;
-    const all = registry?.list?.() ?? [];
+    const registry = this.ctx.get("workspaceRegistry") as WorkspaceRegistryLike | undefined;
+    const all = workspaceRows(registry);
     if (all.length === 0) {
       await this.adapter.sendText(target, this.t.noWorkspaces);
       return;

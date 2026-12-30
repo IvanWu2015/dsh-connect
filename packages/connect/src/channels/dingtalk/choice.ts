@@ -2,6 +2,8 @@ import type { ChoiceOption, ChoiceResult } from "../../types.js";
 
 export interface PendingMenu {
   conversationId: string;
+  /** Logical conversation scope; per-user group members share the physical id. */
+  scopeKey?: string;
   senderKey?: string;
   allowed?: (channel: string, chatKey: string, senderKey: string) => boolean;
   options: readonly ChoiceOption[];
@@ -45,6 +47,7 @@ export class DingtalkChoices {
     send: () => Promise<unknown>,
     onPresented?: (messageId: string) => void,
     allowed?: (channel: string, chatKey: string, senderKey: string) => boolean,
+    scopeKey = conversationId,
   ): Promise<ChoiceResult> {
     const key = `${conversationId}:${++this.next}`;
     if (this.stopped) return Promise.resolve({choice: undefined, messageId: ""});
@@ -75,10 +78,13 @@ export class DingtalkChoices {
         if (this.stopped) { abort(); return; }
         if (this.active.get(key) !== current || this.pendingMenus.has(key)) { abort(); return; }
         for (const previous of [...this.pendingMenus.values()]) {
-          if (previous.conversationId === conversationId) previous.resolve("");
+          // Only supersede a menu in the same logical conversation. A per-user
+          // group shares the physical conversation id between independent
+          // members: one member's new prompt must not cancel the other's.
+          if (previous.conversationId === conversationId && (previous.scopeKey ?? previous.conversationId) === scopeKey) previous.resolve("");
         }
         const menu: PendingMenu = {
-          conversationId, senderKey: current.owner, allowed, options: [...options],
+          conversationId, scopeKey, senderKey: current.owner, allowed, options: [...options],
           resolve: choice => finish({choice, messageId: key}),
           timer: setTimeout(() => finish({choice: undefined, messageId: key}), this.timeoutMs),
         };

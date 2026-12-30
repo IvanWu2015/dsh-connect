@@ -10,10 +10,10 @@ import { makeSdkRuntime } from "./sdk-runtime.mjs";
 
 // Built plugin + target AgentLoop/SessionStore/Cordis; only chat and model are local.
 test("target SDK registers the plugin and completes a bridge turn", { timeout: 30000 }, async (t) => {
-  // DSH's 0.3 JSONL persistence imports Node's zstd API. That fixture cannot
+  // DSH's JSONL persistence imports Node's zstd API. That fixture cannot
   // even be imported on Node 20; skip only this full-SDK integration there.
   if (typeof zlib.createZstdCompress !== "function") {
-    t.skip("DSH 0.3 persisted-session fixture requires Node.js zlib zstd support (Node >= 22.15)");
+    t.skip("DSH persisted-session fixture requires Node.js zlib zstd support (Node >= 22.15)");
     return;
   }
   const sdk = await makeSdkRuntime();

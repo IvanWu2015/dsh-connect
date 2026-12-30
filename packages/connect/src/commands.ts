@@ -34,6 +34,14 @@ export type Command =
   | { readonly kind: "remind"; readonly text: string }
   | { readonly kind: "send"; readonly path: string }
   | { readonly kind: "broadcast"; readonly text: string }
+  | { readonly kind: "invite"; readonly admin: boolean; readonly minutes?: number; readonly invalid?: true }
+  | { readonly kind: "join"; readonly code: string }
+  | { readonly kind: "members" }
+  | { readonly kind: "kick"; readonly userKey: string }
+  | { readonly kind: "role"; readonly userKey: string; readonly role: string }
+  | { readonly kind: "usage"; readonly days?: number; readonly invalid?: true }
+  | { readonly kind: "quota"; readonly arg: string }
+  | { readonly kind: "doctor" }
   | { readonly kind: "help" }
   | { readonly kind: "message"; readonly text: string };
 
@@ -144,6 +152,36 @@ export function parseCommand(raw: string): Command {
     case "/broadcast":
     case "/announce":
       return { kind: "broadcast", text: arg ?? "" };
+    case "/invite":
+    case "/invite-admin": {
+      if (arg === undefined || arg === "") return { kind: "invite", admin: head === "/invite-admin" };
+      const raw = /^\d+$/.test(arg) ? Number(arg) : Number.NaN;
+      return Number.isSafeInteger(raw) && raw > 0
+        ? { kind: "invite", admin: head === "/invite-admin", minutes: raw }
+        : { kind: "invite", admin: head === "/invite-admin", invalid: true };
+    }
+    case "/join":
+      return { kind: "join", code: arg ?? "" };
+    case "/members":
+    case "/member":
+      return { kind: "members" };
+    case "/kick":
+      return { kind: "kick", userKey: arg ?? "" };
+    case "/role": {
+      const space = (arg ?? "").indexOf(" ");
+      const userKey = space === -1 ? (arg ?? "").trim() : (arg ?? "").slice(0, space).trim();
+      const role = space === -1 ? "" : (arg ?? "").slice(space + 1).trim();
+      return { kind: "role", userKey, role };
+    }
+    case "/usage": {
+      if (arg === undefined || arg === "") return { kind: "usage" };
+      const days = /^\d+$/.test(arg) ? Number(arg) : Number.NaN;
+      return Number.isSafeInteger(days) ? { kind: "usage", days } : { kind: "usage", invalid: true };
+    }
+    case "/quota":
+      return { kind: "quota", arg: arg ?? "" };
+    case "/doctor":
+      return { kind: "doctor" };
     case "/help":
     case "/start":
       return { kind: "help" };
@@ -180,6 +218,15 @@ export function helpText(t: Messages): string {
     "- `/remind <time> <text>` " + t.helpRemind,
     "- `/send <path>` " + t.helpSend,
     "- `/broadcast <text>` " + t.helpBroadcast,
+    "- `/invite [minutes]` " + t.helpInvite,
+    "- `/invite-admin [minutes]` " + t.helpInviteAdmin,
+    "- `/join <code>` " + t.helpJoin,
+    "- `/members` " + t.helpMembers,
+    "- `/kick <user>` " + t.helpKick,
+    "- `/role <user> <admin|member>` " + t.helpRole,
+    "- `/usage [days]` " + t.helpUsage,
+    "- `/quota [user] [limit|off]` " + t.helpQuota,
+    "- `/doctor` " + t.helpDoctor,
     "- `/new` " + t.helpNew,
     "- `/clear` " + t.helpClear,
     "- `/stop` " + t.helpStop,

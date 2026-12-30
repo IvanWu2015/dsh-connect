@@ -49,6 +49,8 @@
 | `language` | `string` | `"zh"` | ✅ | 回复语言 |
 | `allowUsers` | `string[]` | `[]` | ✅ | **兜底**发送者白名单：只对没有单独设置名单的渠道生效。用户 ID 因渠道而异，因此每个渠道在自己的卡片上有 `allowUsers`；某渠道显式留空表示该渠道不限制，会覆盖这里的兜底 |
 | `allowChats` | `string[]` | `[]` | ✅ | **兜底**会话白名单；渠道自己的名单优先。见 `allowUsers` |
+| `teamMode` | `boolean` | `false` | ✅ | 团队模式。开启后 `allowUsers` 中的用户成为所有者，可以在聊天里用 `/invite` 邀请成员；被邀请的成员/管理员保存在 `<stateDir>/team.json`。**开启后空 `allowUsers` 不再表示“允许所有人”**：没有所有者，只有被邀请的成员能使用。修改后需重启 `dsh` |
+| `groupSessionMode` | `"shared" \| "per-user"` | `"shared"` | ✅ | 群聊会话粒度。`shared` 沿用整群共用一个会话；`per-user` 让每位群成员拥有独立的 DSH 会话与上下文（回复仍发到同一个群）。修改后需重启 `dsh` |
 | `stateDir` | `string` | — | — | 状态目录 |
 | `autoMirror` | `boolean` | `true` | ✅ | 是否自动镜像 |
 | `streamHeartbeatMs` | `number` | `60000` | ✅ | 流式心跳间隔 |
@@ -60,6 +62,20 @@
 > **面板改了要重启 `dsh` 才生效。** 核心配置在插件加载时只解析一次，`AgentRunner` 构造时就把其中几项拷成了实例字段，所以通用设置里每一项的说明都写着「修改后需重启 dsh 才生效」——这是当前实现的真实行为，不是文案保守。渠道设置（凭据、`requireMention` 等）走的是同一条保存缝，但那是**热重载**的，改完即生效；两边的差别在面板上各自的说明里写明了。
 >
 > **被 `dsh.shared.config.json` 压过的键**（`workDir` / `language` / `autoMirror`）在面板里照常可编辑，但若共享配置确实设了它，字段上方会多出一条来源提示，说明此处修改不会生效。`workspaces` 不走这个机制：共享配置对它是**追加合并**（与 `additionalWorkspaces` 合并）而非覆盖，所以面板的修改确实有效，它带的是静态说明。
+
+### 团队模式配置示例
+
+```yaml
+    teamMode: true
+    allowUsers: [ou_你的open_id]   # 每个启用的渠道都需要有所有者
+    groupSessionMode: per-user     # 可选；默认 shared
+```
+
+团队模式打开后，用 `/invite [分钟]`（管理员）或 `/invite-admin [分钟]`（仅所有者）生成邀请码；新成员在机器人会话里发送 `/join <邀请码>`。邀请码按渠道隔离、一次性、默认 30 分钟有效。`/members`、`/usage [天数]`、`/quota <用户> <tokens|off>`、`/role <用户> admin|member`、`/kick <用户>` 见根 README 的命令表。
+
+* 每日额度按本地自然日累计**输入 + 输出** token；一轮结束后才记账，因此跨过上限的那一轮会完成，下一轮才会被拒绝。额度只对通过 `/invite` 加入的成员生效；配置在 `allowUsers` 中的所有者不受限。
+* 用量与团队成员保存在 `<stateDir>/team.json`（本地文件，不包含消息正文）。
+* 聊天里发送 `/doctor`，或在设置面板点「运行体检」，查看启用的渠道、连接状态、默认模型与目录可写性；未配置所有者的渠道也会报出来。体检不发送测试消息。
 
 ---
 

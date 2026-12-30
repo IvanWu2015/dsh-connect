@@ -137,6 +137,9 @@ const STYLE = `
 .dsh-connect-settings .ds-onboard-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
 .dsh-connect-settings .ds-onboard-btn{align-self:flex-start}
 .dsh-connect-settings .ds-onboard a{color:var(--ds-accent);word-break:break-all}
+.dsh-connect-settings .ds-doctor-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:4px}
+.dsh-connect-settings .ds-doctor-wrap{list-style:none}
+.dsh-connect-settings .ds-doctor-item{display:flex;flex-wrap:wrap;align-items:baseline;gap:6px;font-size:12px;line-height:1.5}
 .dsh-connect-settings .ds-status{font-size:12px;color:var(--ds-muted)}
 `;
 
@@ -520,6 +523,61 @@ function renderIssue(issue, t) {
     h('span', null, tr(t, `w.${issue.code}`, issue.code)));
 }
 
+/**
+ * One line of the connection-health card. The host sends a stable check id plus
+ * optional technical detail; all surrounding wording is owned by the pane's
+ * locale, so a report rendered in an English UI stays English even when the
+ * bot's reply language is Chinese.
+ */
+function renderDoctorCheck(check, t) {
+  const subject = check.subject === undefined
+    ? ''
+    : check.id === 'channel'
+      ? ` ${tr(t, `channel.${check.subject}`, check.subject)}`
+      : ` ${check.subject}`;
+  const label = `${tr(t, `doctor.check.${check.id}`, check.id)}${subject}`;
+  let detail = check.detail;
+  if (check.id === 'team' && check.detail === 'no-owner') detail = t('doctor.team.noOwner');
+  else if (check.id === 'team' && check.detail !== undefined) {
+    detail = tr(t, 'doctor.team.uncovered', '{list}').replace('{list}', check.detail);
+  } else if (check.id === 'channels' && check.detail === 'none') detail = t('doctor.channels.none');
+  else if (check.id === 'channel' && check.detail === 'running-unverified') detail = t('doctor.channel.unverified');
+  else if (detail === 'none') detail = t('doctor.detail.none');
+  const status = tr(t, `doctor.status.${check.status}`, check.status);
+  const statusClass = check.status === 'pass' ? ' ds-badge-ok' : check.status === 'fail' || check.status === 'warn' ? ' ds-badge-warn' : '';
+  return h('div', { className: 'ds-doctor-item', 'data-status': check.status },
+    h('span', { className: `ds-badge${statusClass}` }, status),
+    h('span', null, label),
+    detail === undefined || detail === '' ? null : h('code', { className: 'ds-issue-reason' }, detail));
+}
+
+function renderDoctor(doctor, t, onRun) {
+  const busy = doctor?.running === true;
+  const report = doctor?.report;
+  const checks = report?.checks ?? [];
+  const failures = checks.filter((check) => check.status === 'fail').length;
+  const summary = report === undefined
+    ? null
+    : failures === 0
+      ? t('doctor.ok')
+      : tr(t, 'doctor.problems', '{n}').replace('{n}', String(failures));
+  return h('section', { className: 'ds-card ds-doctor' },
+    h('div', { className: 'ds-onboard-row' },
+      h('h4', { className: 'ds-card-title' }, t('doctor.title')),
+      h('button', {
+        type: 'button',
+        className: 'ds-btn ds-doctor-btn',
+        disabled: busy,
+        onClick: onRun,
+      }, busy ? t('doctor.running') : t('doctor.run'))),
+    h('p', { className: 'ds-hint ds-doctor-note' }, t('doctor.note')),
+    doctor?.error === undefined ? null
+      : h('p', { className: 'ds-issue' }, `${t('doctor.error')}${doctor.error}`),
+    checks.length === 0 ? null
+      : h('ul', { className: 'ds-doctor-list' }, ...checks.map((check, index) => h('li', { key: `doctor-${index}`, className: 'ds-doctor-wrap' }, renderDoctorCheck(check, t)))),
+    summary === null ? null : h('p', { className: 'ds-status' }, summary));
+}
+
 // Which general group the read-only model row sits in. Named rather than
 // implied by position: the row lives in the last card today, and reordering
 // `GENERAL_FIELD_GROUPS` must not silently drop it into an unrelated group.
@@ -619,6 +677,9 @@ export function ConnectSettingsTab({ rpcCall, t }) {
   // written into state from an effect would never be set at all (the same
   // reason `openOverride` starts null).
   const [viewOverride, setViewOverride] = React.useState(null);
+  // Connection-health result. Appended after the other hooks so existing
+  // positional test stubs keep their meanings. `null` = never run.
+  const [doctor, setDoctor] = React.useState(null);
   const rpc = (endpoint, payload) => rpcCall(endpoint, payload);
 
   React.useEffect(() => {
@@ -719,6 +780,10 @@ export function ConnectSettingsTab({ rpcCall, t }) {
     // and this code must not touch it.)
     setNotices([...carried, ...failures]);
     setStatus(failures.length > 0 ? 'error' : 'saved');
+    // A report describes the state at the moment its checks ran; after a
+    // config/credential write it is stale. Clear it rather than leave a green
+    // report over a channel that may now be misconfigured.
+    setDoctor(null);
   };
 
   // Start a one-click run, then watch it. The polling life is in this handler
@@ -752,10 +817,24 @@ export function ConnectSettingsTab({ rpcCall, t }) {
         setCreds(snap.credentials ?? {});
         setNotices(snapshotIssues(snap));
       } catch { /* the outcome lines still say what happened */ }
+      setDoctor(null);
     }
   };
   const onOnboardCancel = async () => {
     try { setOnboarding(await callRpc(rpc, 'onboarding.cancel', {})); } catch { /* the poll notices on its own */ }
+  };
+  const onDoctor = async () => {
+    const token = Symbol('doctor-request');
+    setDoctor({ running: true, token });
+    try {
+      const report = await callRpc(rpc, 'doctor.run', {});
+      // A save/onboarding or another check may have invalidated this request
+      // while it was in flight. Never restore a report for an older state.
+      setDoctor((current) => current?.token === token ? { report, token } : current);
+    } catch (error) {
+      const message = rpcReason(error) ?? String(error);
+      setDoctor((current) => current?.token === token ? { error: message, token } : current);
+    }
   };
 
   const setChannels = (ch, on) => {
@@ -921,6 +1000,7 @@ export function ConnectSettingsTab({ rpcCall, t }) {
           h('div', { className: 'ds-status' }, form.live ? t('livePlane') : t('filePlane')),
         ),
       ],
+    renderDoctor(doctor, t, onDoctor),
     // Last child of the root, not of a card: `position:sticky` pins to the
     // nearest scrollport only while its containing block is the scrolled box.
     // Nested in the defaults card it could never move outside that card, so it

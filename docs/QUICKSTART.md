@@ -76,6 +76,8 @@ Host plugins only load after a process restart:
 2. In a group, **@mention the bot** (because `requireMention: true`); in a DM, just send.
 3. Send a task (e.g. "list the files in the current directory") — you should see the bot reply "Thinking…" first, then stream the result.
 
+If any step seems wrong, send `/doctor` in the chat (or press **Run check** in **Settings → dsh-connect**). It reports the enabled channels, live connection state, default model and workspace/state-directory writability; failures keep their raw reason.
+
 ## 7. Troubleshooting
 
 | Symptom | Fix |
@@ -84,3 +86,4 @@ Host plugins only load after a process restart:
 | Startup error `connect-feishu: appId and appSecret are required` | Check the config or environment variables |
 | "no adapter serves provider" | No usable model is configured in DSH — set up a DeepSeek model on the Web UI models page first |
 | You want group replies without @mention | `requireMention: false` (note: the bot will then respond to every group message) |
+| Need a quick health check | Send `/doctor` in chat or press **Run check** in the settings pane |

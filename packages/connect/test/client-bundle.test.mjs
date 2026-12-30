@@ -200,6 +200,9 @@ function render(lang, opts = {}) {
     // same reason: `null` means "the user has not chosen", which is what every
     // render that does not opt in gets — and what the default-view test needs.
     opts.view ?? null,
+    // The connection-health result, appended after the view override. `null`
+    // means the user has not pressed the check button yet.
+    opts.doctor ?? null,
   ], opts.rpc);
   const { tree, text, elements: els } = pane.draw();
   return { tree, text, elements: els, localeTable: pane.localeTable, slot: pane.slot, pane };
@@ -883,7 +886,7 @@ test("the access badge costs no hook slot", () => {
   // file's fixture would feed the wrong values into the wrong names without a
   // single type error.
   const { pane } = render("zh", { snapshot: { ...SNAPSHOT, channelStatus: { feishu: { state: "connected" } } } });
-  assert.equal(pane.hooksUsed(), 8, "the pane reads a different number of hook slots than this file supplies");
+  assert.equal(pane.hooksUsed(), 9, "the pane reads a different number of hook slots than this file supplies");
 });
 
 test("a call with nothing to report renders no problem list at all", () => {
@@ -1127,7 +1130,7 @@ test("the one-click state is the seventh hook, and the six before it are undistu
   // `onboarding`, so `queued[0..6]` keep their meanings and a seed written
   // before that change — which is every seed in this file — reads `undefined`
   // for the view and lands on the default one.
-  assert.equal(pane.hooksUsed(), 8, "the component reads a different number of hook slots than this file supplies");
+  assert.equal(pane.hooksUsed(), 9, "the component reads a different number of hook slots than this file supplies");
   assert.deepEqual(pane.queued[0], snapshotToForm(SNAPSHOT));
   assert.equal(pane.queued[1], "idle");
   assert.deepEqual(pane.queued[2], SNAPSHOT.credentials);
@@ -1327,4 +1330,44 @@ test("a cancelled run and a failed one read differently, reason and all", () => 
   assert.ok(failed[0].includes("invalid_app_name"), `the host's reason was dropped: ${failed[0]}`);
   // A run that died before creating anything must not claim it created one.
   assert.ok(!failed[0].includes(L["onboard.created"]), "a failed run claimed it created an app");
+});
+
+test("the connection-check button calls doctor.run and renders its report via the locale", async () => {
+  const calls = [];
+  const report = {
+    checkedAt: 1,
+    checks: [
+      { id: "channels", status: "fail", detail: "none" },
+      { id: "channel", subject: "feishu", status: "pass" },
+      { id: "channel", subject: "telegram", status: "warn", detail: "running-unverified" },
+      { id: "model", status: "pass", detail: "deepseek/chat" },
+      { id: "workspace", status: "warn", detail: "/tmp/work" },
+    ],
+  };
+  const rpc = async (endpoint, payload) => {
+    calls.push([endpoint, payload]);
+    if (endpoint === "doctor.run") return { ok: true, value: report };
+    return { ok: true, value: SNAPSHOT };
+  };
+  const pane = mount("zh", [
+    snapshotToForm(SNAPSHOT), "idle", { ...SNAPSHOT.credentials }, ALL_OPEN, ALL_OPEN, [], null, null, null,
+  ], rpc);
+  const L = pane.localeTable.zh;
+  const initial = pane.draw();
+  assert.equal(initial.text.includes(L["doctor.title"]), true, "the health card is not rendered");
+  const button = initial.elements.find((el) => hasClass(el, "ds-doctor-btn"));
+  assert.ok(button, "no connection-check button");
+  assert.equal(visibleText(button).join(""), L["doctor.run"]);
+
+  await button.props.onClick();
+  assert.deepEqual(calls, [["doctor.run", {}]], "the check did not call the host's doctor endpoint once");
+
+  const after = pane.draw();
+  assert.ok(after.text.includes(L["doctor.channels.none"]), "the channels failure was not localized");
+  assert.ok(after.text.includes(L["doctor.status.fail"]), "the status badge is missing");
+  assert.ok(after.text.includes(L["doctor.status.warn"]), "the warning status badge is missing");
+  assert.ok(after.text.includes(L["doctor.channel.unverified"]), "the no-probe warning is not localized");
+  assert.ok(after.text.includes("deepseek/chat"), "the model detail was dropped");
+  assert.ok(after.text.includes(L["doctor.check.channel"]) && after.text.includes(L["doctor.check.workspace"]));
+  assert.ok(after.text.includes(L["doctor.problems"].replace("{n}", "1")), "the problem summary is missing");
 });

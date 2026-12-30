@@ -24,6 +24,7 @@ import type {
 } from "../../types.js";
 import type { Language } from "../../i18n.js";
 import { baseChatId, encodeChatKey } from "../../chat-key.js";
+import { parseCommand } from "../../commands.js";
 import {
   isChannelConnectionState,
   type ChannelConnectionStatus,
@@ -434,7 +435,7 @@ export class FeishuAdapter implements ChannelAdapter {
    * then a tap on the old card has no handler. The CHAT is reliable, so that is what this takes.
    * Returns false when nothing is waiting, which is the honest "this question is over".
    */
-  representForChat?: (chatId: string) => boolean;
+  representForChat?: (chatId: string, senderKey?: string) => boolean;
   /**
    * Read back one card the adapter sent: its header title and its option labels.
    *
@@ -463,7 +464,7 @@ export class FeishuAdapter implements ChannelAdapter {
   constructor(
     config: FeishuConfig,
     private readonly logger?: { info?: (...args: unknown[]) => void; warn?: (...args: unknown[]) => void; error?: (...args: unknown[]) => void },
-    private readonly isChatAllowed?: (channel: string, chatKey: string, senderKey: string) => boolean,
+    private readonly isChatAllowed?: (channel: string, chatKey: string, senderKey: string, text?: string) => boolean,
   ) {
     const appId = config.appId ?? process.env.FEISHU_APP_ID;
     const appSecret = config.appSecret ?? process.env.FEISHU_APP_SECRET;
@@ -656,7 +657,7 @@ export class FeishuAdapter implements ChannelAdapter {
       this.logger?.info?.(`connect-feishu: received message chat=${msg.chatId} sender=${msg.senderId} type=${msg.chatType} len=${String(msg.content?.length ?? 0)}`);
       // Allowlist gate BEFORE downloading anything: rejected senders' files
       // never touch disk (the core re-checks later for the full policy).
-      if (this.isChatAllowed !== undefined && !this.isChatAllowed("feishu", msg.chatId, msg.senderId)) {
+      if (this.isChatAllowed !== undefined && !this.isChatAllowed("feishu", msg.chatId, msg.senderId, msg.content)) {
         this.logger?.warn?.(`connect-feishu: message from chat=${msg.chatId} sender=${msg.senderId} rejected by allowlist (skipped download)`);
         return;
       }
@@ -665,7 +666,12 @@ export class FeishuAdapter implements ChannelAdapter {
       // rejection — dsh web has no runtime fallback and the whole process would
       // exit mid-task.
       try {
-      const dl = await this.downloadResources(msg);
+      // Commands consume text only. In particular, team mode deliberately lets
+      // an uninvited sender's `/join CODE` reach invite redemption — it must
+      // not also cause that sender's attachments to be downloaded to disk.
+      const dl = parseCommand(msg.content).kind === "message"
+        ? await this.downloadResources(msg)
+        : { images: [], files: [] } as { images: string[]; files: string[]; imageError?: string; fileError?: string };
       // With thread isolation, a message inside a group thread gets its own
       // chatKey (hence its own DSH session). The base chat id still drives the
       // allowlist gate above.
@@ -699,6 +705,13 @@ export class FeishuAdapter implements ChannelAdapter {
       // A callback's chat is part of the routing identity. Sender admission
       // alone must not let a valid user drive another chat's card or notices.
       if (!this.cardChats.has(evt.chatId)) return;
+      // A live card does not make a removed member authorized. Re-check the
+      // current channel policy on every tap, just as Telegram/DingTalk do;
+      // ownership checks below still keep another valid member off this card.
+      if (this.isChatAllowed !== undefined && !this.isChatAllowed("feishu", evt.chatId, evt.operator?.openId ?? "")) {
+        this.logger?.warn?.(`connect-feishu: ignored card action from a sender no longer allowed (chat=${evt.chatId})`);
+        return;
+      }
       // A tap on the expired card's "tap to continue" button has no live prompt behind it:
       // expiry retired the listener on purpose, and the bridge is re-presenting on its own
       // schedule. Hand the revive straight to whoever is waiting on this card so the question
@@ -722,7 +735,7 @@ export class FeishuAdapter implements ChannelAdapter {
         //
         // So do not trust the id, trust the CHAT: ask the bridge to re-present whatever question
         // is live here. An expired card then costs nothing — the worst case is another redraw.
-        if (this.representForChat?.(evt.chatId) === true) {
+        if (this.representForChat?.(evt.chatId, evt.operator?.openId) === true) {
           return;
         }
         // Nothing is waiting in this chat, so the question really is over. Two causes for a card

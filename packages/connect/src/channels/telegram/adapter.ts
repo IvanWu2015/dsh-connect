@@ -25,6 +25,8 @@ import { callbackMatches, wireChoices } from "../../telegram-callbacks.js";
 import { buildInlineKeyboard as buildWireInlineKeyboard } from "./inline-keyboard.js";
 import type { ChoiceContext } from "../../types.js";
 import { telegramMessages, type TelegramMessages } from "./i18n.js";
+import { baseChatId } from "../../chat-key.js";
+import { parseCommand } from "../../commands.js";
 
 export interface TelegramConfig {
   botToken?: string;
@@ -37,7 +39,7 @@ export interface TelegramConfig {
   pollingRetryDelayMs?: number;
   /** HTTP base URL override (local Bot API server). */
   baseUrl?: string;
-  isAllowed?: (channel: string, chatKey: string, senderKey: string) => boolean;
+  isAllowed?: (channel: string, chatKey: string, senderKey: string, text?: string) => boolean;
   onOffset?: (offset: number) => void;
   stateDir?: string;
   cursorStore?: TelegramCursorStore;
@@ -48,9 +50,15 @@ type RegisterChoiceInput = {
   target: OutboundTarget; prompt: ChoicePrompt; signal?: AbortSignal; context?: ChoiceContext;
   chatId: string; messageId: number; ref: string; publishingKey?: string; buttons: ReturnType<typeof wireChoices>;
   generation: number; onPresented?: (messageId: string) => void;
+  /** Logical conversation (per-user group members share one physical chatId). */
+  scopeKey: string;
+  /** Cursor identity; never used as a transport chat id. */
+  cursorKey: string;
 };
 interface PendingChoice {
   chatId: string;
+  scopeKey: string;
+  cursorKey: string;
   senderId: number;
   triggerMessageId: number;
   active?: boolean;
@@ -184,9 +192,9 @@ export class TelegramAdapter implements ChannelAdapter {
   private readonly client: TelegramClient;
   private readonly t: TelegramMessages;
   private readonly requireMention: boolean;
-  private readonly isAllowed?: (channel: string, chatKey: string, senderKey: string) => boolean;
-  private readonly isAuthorized = (chatKey: string, senderId: unknown): boolean =>
-    this.isAllowed === undefined || (typeof senderId === "number" && this.isAllowed("telegram", chatKey, String(senderId)));
+  private readonly isAllowed?: (channel: string, chatKey: string, senderKey: string, text?: string) => boolean;
+  private readonly isAuthorized = (chatKey: string, senderId: unknown, text?: string): boolean =>
+    this.isAllowed === undefined || (typeof senderId === "number" && this.isAllowed("telegram", chatKey, String(senderId), text));
   private readonly onOffset?: (offset: number) => void;
   private pollAbort?: AbortController;
   private choiceAbort = new AbortController();
@@ -380,7 +388,7 @@ export class TelegramAdapter implements ChannelAdapter {
       entry.chatId === queryChatId && entry.triggerMessageId === cardId
       && (entry.senderId === incomingSender || (query.message?.chat?.type === "private" && Number.isNaN(entry.senderId) && permitted))
       && entry.options.has(rawId) && (entry.context === undefined
-        || this.promptCursors.accepts(encodeMessageRef(queryChatId, Number(cardId)), entry.generation))) : undefined;
+        || this.promptCursors.accepts(entry.cursorKey, entry.generation))) : undefined;
     if (pending !== undefined && pending.active) {
       // Older explicit confirmation callbacks use their logical IDs. Other
       // bodies map through the live keyboard's bounded wire token.
@@ -407,13 +415,19 @@ export class TelegramAdapter implements ChannelAdapter {
     const chatId = String(chat.id);
     const chatType: "p2p" | "group" = chat.type === "private" ? "p2p" : "group";
     const senderKey = message.from === undefined ? chatId : String(message.from.id);
+    const rawText = message.text ?? message.caption ?? "";
+    // In groups the bot must be mentioned. Telegram clients send that as a
+    // leading `@bot` or as `/command@bot`; without normalizing it, every group
+    // slash command (including /join and /invite) would fall through to the
+    // agent as ordinary text. Non-command text is deliberately left untouched.
+    const text = normalizeTelegramCommandText(rawText);
     // The adapter's allowlist is checked before any download/temp write. The
-    // core checks it again before routing; a missing check is not "allow all".
-    if (!this.isAuthorized(chatId, message.from?.id)) return undefined;
-    const text = message.text ?? message.caption ?? "";
+    // text is included so a one-time `/join CODE` may reach the core from a
+    // sender who is not a member yet. The core re-checks before routing.
+    if (!this.isAuthorized(chatId, message.from?.id, text)) return undefined;
 
     // Group mention policy: require an @-mention of this bot (or a reply to it).
-    if (chatType === "group" && this.requireMention && !isBotMentioned(message, text, this.botUsername, this.botId)) {
+    if (chatType === "group" && this.requireMention && !isBotMentioned(message, rawText, this.botUsername, this.botId)) {
       return undefined;
     }
 
@@ -423,14 +437,18 @@ export class TelegramAdapter implements ChannelAdapter {
     let imageError: string | undefined;
     let fileError: string | undefined;
 
-    if (message.photo !== undefined && message.photo.length > 0) {
+    // Slash commands act on text only. This is security-relevant for the sole
+    // pre-membership team command `/join CODE`: its sender gate must not turn
+    // an unauthorized attachment into a network download and temp-file write.
+    const commandOnly = parseCommand(text).kind !== "message";
+    if (!commandOnly && message.photo !== undefined && message.photo.length > 0) {
       const largest = message.photo[message.photo.length - 1];
       const res = await this.client.downloadFileToTemp(largest.file_id, `photo_${largest.file_unique_id}.jpg`);
       if (res.error !== undefined) imageError = res.error;
       else if (res.path !== "") images.push(res.path);
     }
     const media = message.document ?? message.voice ?? message.video ?? message.audio;
-    if (media !== undefined) {
+    if (!commandOnly && media !== undefined) {
       const name = message.document?.file_name ?? `${media.file_id}.${media === message.voice ? "ogg" : media === message.video ? "mp4" : "mp3"}`;
       const res = await this.client.downloadFileToTemp(media.file_id, name);
       if (res.error !== undefined) fileError = res.error;
@@ -463,7 +481,7 @@ export class TelegramAdapter implements ChannelAdapter {
 
   async sendText(target: OutboundTarget, text: string): Promise<void> {
     const html = markdownToTelegramHtml(text);
-    await this.client.sendMessage(target.chatKey, html, {
+    await this.client.sendMessage(baseChatId(target.chatKey), html, {
       parse_mode: "HTML",
       ...(target.replyRef === undefined ? {} : { reply_to_message_id: Number(target.replyRef) }),
       disable_web_page_preview: true,
@@ -473,7 +491,7 @@ export class TelegramAdapter implements ChannelAdapter {
   async sendCard(target: OutboundTarget, card: SummaryCard): Promise<void> {
     const html = markdownToTelegramHtml(card.markdown);
     const atPrefix = target.atUsers !== undefined && target.atUsers.length > 0 ? `${mentionHtml(target.atUsers)}\n` : "";
-    await this.client.sendMessage(target.chatKey, `${atPrefix}${html}`, {
+    await this.client.sendMessage(baseChatId(target.chatKey), `${atPrefix}${html}`, {
       parse_mode: "HTML",
       ...(target.replyRef === undefined ? {} : { reply_to_message_id: Number(target.replyRef) }),
       disable_web_page_preview: true,
@@ -486,14 +504,14 @@ export class TelegramAdapter implements ChannelAdapter {
     const replyTo = target.replyRef === undefined ? undefined : Number(target.replyRef);
     const data = Buffer.from(bytes);
     if (telegramFileMethod(filename) === "sendPhoto") {
-      await this.client.sendPhoto(target.chatKey, data, filename, { reply_to_message_id: replyTo });
+      await this.client.sendPhoto(baseChatId(target.chatKey), data, filename, { reply_to_message_id: replyTo });
     } else {
-      await this.client.sendDocument(target.chatKey, data, filename, { reply_to_message_id: replyTo });
+      await this.client.sendDocument(baseChatId(target.chatKey), data, filename, { reply_to_message_id: replyTo });
     }
   }
 
   async streamText(target: OutboundTarget, chunks: AsyncIterable<string>): Promise<void> {
-    const chatId = target.chatKey;
+    const chatId = baseChatId(target.chatKey);
     let fullText = "";
     let lastFlushAt = 0;
 
@@ -539,7 +557,12 @@ export class TelegramAdapter implements ChannelAdapter {
     if (this.stopped || _signal?.aborted) return { choice: undefined, messageId: updateMessageId ?? "" };
     // Each send has its own nonce even before Telegram assigns a numeric id.
     // The viewport is the authoritative identity persisted in the option map.
-    const draftRef = encodeMessageRef(target.chatKey, 0);
+    const chatId = baseChatId(target.chatKey);
+    // Keep generation/ledger identity scoped to the logical conversation while
+    // using baseChatId only as the Bot API transport id. Otherwise a second
+    // member's prompt in a per-user group rotates the first member's cursor.
+    const scopeKey = target.chatKey;
+    const draftRef = encodeMessageRef(scopeKey, 0);
     const nonce = randomUUID();
     // Editing a message rotates its one cursor to the new generation. The
     // generation used in the keyboard must be that exact value, or the first
@@ -547,7 +570,7 @@ export class TelegramAdapter implements ChannelAdapter {
     // A second edit rotates again and invalidates the older in-flight result.
     // Unpublished sends use their own pre-publication slot.
     const generation = updateMessageId !== undefined
-      ? this.promptCursors.rotate(encodeMessageRef(target.chatKey, decodeMessageRef(updateMessageId).messageId))
+      ? this.promptCursors.rotate(encodeMessageRef(scopeKey, decodeMessageRef(updateMessageId).messageId))
       : this.promptCursors.rotate(draftRef);
     // The keyed pending entry owns the full option map (including long logical
     // IDs); its wire tokens remain bounded and generation/card-scoped.
@@ -563,8 +586,6 @@ export class TelegramAdapter implements ChannelAdapter {
       ? ""
       : `\n<i>${escapeHtml(prompt.footer)}</i>`;
     const text = `${title}${desc}${footer}`;
-    const chatId = target.chatKey;
-
     const editing = updateMessageId !== undefined;
     const targetMessageId = editing ? decodeMessageRef(updateMessageId).messageId : Number.NaN;
     const ref = encodeMessageRef(chatId, targetMessageId);
@@ -574,7 +595,8 @@ export class TelegramAdapter implements ChannelAdapter {
       // from an older button may then retire the new card's pending choice.
       for (const old of new Set(this.pendingChoices.values())) if (old.chatId === chatId && old.triggerMessageId === targetMessageId) old.resolve(undefined);
     }
-    return await this.publishChoice(ref, _signal, editing ? ref : undefined, text, keyboard, { target, prompt, signal: _signal, context, chatId, messageId: targetMessageId, buttons: generated, generation, onPresented });
+    const editingCursor = editing ? encodeMessageRef(scopeKey, targetMessageId) : undefined;
+    return await this.publishChoice(ref, _signal, editing ? ref : undefined, text, keyboard, { target, prompt, signal: _signal, context, chatId, scopeKey, cursorKey: editingCursor ?? draftRef, messageId: targetMessageId, buttons: generated, generation, onPresented });
   }
 
   private async publishChoice(ref: string, signal: AbortSignal | undefined, editingRef: string | undefined, text: string, keyboard: { inline_keyboard: { text: string; callback_data: string }[][] }, input: Omit<RegisterChoiceInput, "ref" | "publishingKey">): Promise<ChoiceResult> {
@@ -619,9 +641,10 @@ export class TelegramAdapter implements ChannelAdapter {
         const messageId = editingRef === undefined ? Number((sent as { message_id?: number }).message_id) : input.messageId;
         if (!Number.isFinite(messageId)) throw Error("Telegram card did not return a message ID");
         const publishedRef = encodeMessageRef(chatId, messageId);
+        const publishedCursor = encodeMessageRef(input.scopeKey, messageId);
         if (editingRef === undefined
-          ? !this.promptCursors.publish(publishedRef, generation)
-          : !this.promptCursors.accepts(editingRef, generation)) {
+          ? !this.promptCursors.publish(publishedCursor, generation)
+          : !this.promptCursors.accepts(input.cursorKey, generation)) {
           // An older edit acknowledgement may arrive after a newer edit has
           // already landed. It must neither install buttons nor retire them.
           cut(undefined, publishedRef);
@@ -630,11 +653,13 @@ export class TelegramAdapter implements ChannelAdapter {
         // Older prompts from a separate send must not be armable once a new
         // card has actually landed. In-flight API sends are independent
         // until acknowledged, rather than a shared-generation race.
-        if (editingRef === undefined) for (const old of new Set(this.pendingChoices.values())) if (old.chatId === chatId) old.resolve(undefined);
+        // Retire only older prompts in this logical conversation. Other members'
+        // per-user group prompts share chatId physically but are independent.
+        if (editingRef === undefined) for (const old of new Set(this.pendingChoices.values())) if (old.scopeKey === input.scopeKey) old.resolve(undefined);
         // Retire only older generations whose keyboard was actually displayed.
         // A concurrent send that is still awaiting Telegram keeps its own prompt.
-        for (const old of new Set(this.pendingChoices.values())) if (old.chatId === chatId && old.triggerMessageId !== messageId) old.resolve(undefined);
-        const next = this.registerChoice({ ...input, messageId, ref: publishedRef });
+        for (const old of new Set(this.pendingChoices.values())) if (old.scopeKey === input.scopeKey && old.triggerMessageId !== messageId) old.resolve(undefined);
+        const next = this.registerChoice({ ...input, messageId, ref: publishedRef, cursorKey: publishedCursor });
         // A single registration can detach an older prompt synchronously;
         // attach to the new entry only. Its completion owns this publication.
         pending = next;
@@ -644,7 +669,7 @@ export class TelegramAdapter implements ChannelAdapter {
         const current = next;
         const deadline = setTimeout(() => {
           if (this.pendingChoices.get(current.keys[0] ?? "") !== current) return;
-          void this.promptCursors.rotate(publishedRef);
+          void this.promptCursors.rotate(current.cursorKey);
           current.resolve(undefined);
           void this.client.editMessageText(chatId, messageId, `<i>${escapeHtml(this.t.menuExpired)}</i>`, { parse_mode: "HTML", reply_markup: { inline_keyboard: [] } }).catch(() => undefined);
         }, CHOICE_TIMEOUT_MS);
@@ -676,11 +701,11 @@ export class TelegramAdapter implements ChannelAdapter {
     finish?.();
   }
   private registerChoice(input: RegisterChoiceInput): PendingChoice {
-    const { target, context, chatId, messageId, ref, buttons, generation } = input;
+    const { target, context, chatId, scopeKey, cursorKey, messageId, ref, buttons, generation } = input;
     const ledger = this.pendingChoices;
     const registered: string[] = [];
     const settleState: { active: boolean; fired: boolean; timer?: NodeJS.Timeout } = { active: true, fired: false };
-    const entry: PendingChoice = { chatId, senderId: target.senderKey === undefined ? NaN : Number(target.senderKey), triggerMessageId: messageId, options: new Map(buttons.flatMap(o => [[o.id, o.choice] as const, ...(o.versioned === undefined ? [] : [[o.versioned, o.choice] as const])])), context, keys: registered, generation, resolve: () => undefined, untilSettled: () => new Promise(() => undefined) };
+    const entry: PendingChoice = { chatId, scopeKey, cursorKey, senderId: target.senderKey === undefined ? NaN : Number(target.senderKey), triggerMessageId: messageId, options: new Map(buttons.flatMap(o => [[o.id, o.choice] as const, ...(o.versioned === undefined ? [] : [[o.versioned, o.choice] as const])])), context, keys: registered, generation, resolve: () => undefined, untilSettled: () => new Promise(() => undefined) };
     Object.defineProperties(entry, {
       active: { get: () => settleState.active, enumerable: true },
       timer: { get: () => settleState.timer, set: value => { settleState.timer = value; if (value !== undefined) entry.replacement = undefined; }, enumerable: true },
@@ -717,9 +742,12 @@ export class TelegramAdapter implements ChannelAdapter {
     const ref = decodeMessageRef(messageId);
     if (Number.isNaN(ref.messageId)) return;
     for (const pending of new Set(this.pendingChoices.values())) {
-      if (pending.chatId === ref.chatId && pending.triggerMessageId === ref.messageId) pending.resolve(undefined);
+      if (pending.chatId === ref.chatId && pending.triggerMessageId === ref.messageId) {
+        const cursorKey = pending.cursorKey;
+        pending.resolve(undefined);
+        this.promptCursors.rotate(cursorKey);
+      }
     }
-    this.promptCursors.rotate(messageId);
     try {
       await this.client.editMessageText(ref.chatId, ref.messageId, escapeHtml(summary), { parse_mode: "HTML", reply_markup: { inline_keyboard: [] } });
     } catch {
@@ -728,11 +756,32 @@ export class TelegramAdapter implements ChannelAdapter {
   }
 }
 
+/**
+ * Normalize a Telegram command that carries the bot mention the group policy
+ * required: leading `@bot /cmd args` or the Bot-API-standard `/cmd@bot args`.
+ * Only command-shaped text is changed; ordinary chat text keeps its mention.
+ */
+export function normalizeTelegramCommandText(text: string): string {
+  let out = text.trim();
+  out = out.replace(/^(?:@[A-Za-z0-9_]+\s+)+/, "");
+  if (!out.startsWith("/")) return text;
+  const head = /^(\/[^\s@]+)@[A-Za-z0-9_]+/.exec(out);
+  if (head !== null) out = head[1] + out.slice(head[0].length);
+  return out;
+}
+
 /** True when the message mentions this bot: a reply to it, or an @-mention of its username. */
 export function isBotMentioned(message: TelegramMessage, text: string, botUsername?: string, botId?: number): boolean {
-  // A reply counts as a mention only when it targets this bot (or any bot,
-  // when the bot's own id is unknown) — replying to an arbitrary user in a
-  // group must not trigger the agent.
+  // An explicit `/command@otherbot` is addressed to that bot even when the
+  // message also replies to ours. Check this before the reply fallback so a
+  // reply cannot turn another bot's command into ours.
+  const commandMention = /^\/([^\s@]+)@([A-Za-z0-9_]+)(?=\s|$)/.exec(text.trim());
+  if (commandMention !== null) {
+    if (botUsername === undefined) return false; // cannot prove this command is for us
+    return commandMention[2].toLowerCase() === botUsername.toLowerCase();
+  }
+  // A reply counts as a mention only when it targets this bot — replying to an
+  // arbitrary user in a group must not trigger the agent.
   if (message.reply_to_message !== undefined) {
     const replied = message.reply_to_message.from;
     if (botId !== undefined) return replied?.id === botId;

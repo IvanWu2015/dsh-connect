@@ -56,7 +56,8 @@ var SETTINGS_ENDPOINTS = Object.freeze([
   "settings.status",
   "onboarding.start",
   "onboarding.status",
-  "onboarding.cancel"
+  "onboarding.cancel",
+  "doctor.run"
 ]);
 var MAX_BODY_BYTES = 1024 * 1024;
 
@@ -246,7 +247,9 @@ var GENERAL_FIELD_GROUPS = [
     title: "g.group.access",
     fields: [
       { key: "allowUsers", kind: "list", label: "allowUsers" },
-      { key: "allowChats", kind: "list", label: "allowChats" }
+      { key: "allowChats", kind: "list", label: "allowChats" },
+      { key: "teamMode", kind: "boolean", label: "teamMode" },
+      { key: "groupSessionMode", kind: "select", options: ["shared", "per-user"], label: "groupSessionMode" }
     ]
   },
   {
@@ -558,6 +561,10 @@ var LOCALES = {
     "g.allowUsers.hint": "\u6BCF\u884C\u4E00\u4E2A\u7528\u6237\u6807\u8BC6\uFF1B\u7559\u7A7A\u8868\u793A\u4E0D\u9650\u5236\u3002\u4FEE\u6539\u540E\u9700\u91CD\u542F dsh \u624D\u751F\u6548\u3002",
     "g.allowChats": "\u5141\u8BB8\u7684\u4F1A\u8BDD",
     "g.allowChats.hint": "\u6BCF\u884C\u4E00\u4E2A\u4F1A\u8BDD ID\uFF1B\u7559\u7A7A\u8868\u793A\u4E0D\u9650\u5236\u3002\u4FEE\u6539\u540E\u9700\u91CD\u542F dsh \u624D\u751F\u6548\u3002",
+    "g.teamMode": "\u56E2\u961F\u6A21\u5F0F",
+    "g.teamMode.hint": "\u5F00\u542F\u540E\uFF0CallowUsers \u4E2D\u7684\u7528\u6237\u662F\u6240\u6709\u8005\uFF0C\u53EF\u4EE5\u53D1\u9001 /invite \u9080\u8BF7\u540C\u4E8B\u3002\u88AB\u9080\u8BF7\u7684\u4EBA\u4FDD\u5B58\u5728 stateDir/team.json\uFF0C\u91CD\u542F\u540E\u4ECD\u6709\u6548\u3002\u6B64\u6A21\u5F0F\u4F1A\u5173\u95ED\u300CallowUsers \u4E3A\u7A7A = \u6240\u6709\u4EBA\u53EF\u7528\u300D\u7684\u884C\u4E3A\uFF0C\u5E76\u9700\u8981\u91CD\u542F dsh \u624D\u751F\u6548\u3002",
+    "g.groupSessionMode": "\u7FA4\u804A\u4F1A\u8BDD\u9694\u79BB",
+    "g.groupSessionMode.hint": "\u300C\u5171\u4EAB\u300D\u6CBF\u7528\u539F\u6765\u7684\u884C\u4E3A\uFF1A\u6574\u4E2A\u7FA4\u5171\u7528\u4E00\u4E2A\u4F1A\u8BDD\u3002\u300C\u6309\u7528\u6237\u300D\u8BA9\u7FA4\u91CC\u6BCF\u4F4D\u6210\u5458\u62E5\u6709\u72EC\u7ACB\u7684\u4F1A\u8BDD\u4E0E\u4E0A\u4E0B\u6587\uFF08\u51FA\u7AD9\u6D88\u606F\u4ECD\u53D1\u5230\u540C\u4E00\u4E2A\u7FA4\uFF09\u3002\u4FEE\u6539\u540E\u9700\u91CD\u542F dsh \u624D\u751F\u6548\u3002",
     "g.agentPreset": "\u667A\u80FD\u4F53\u9884\u8BBE",
     "g.agentPreset.hint": "\u65B0\u5EFA\u4F1A\u8BDD\u9ED8\u8BA4\u4F7F\u7528\u7684\u9884\u8BBE\u540D\u79F0\uFF1B\u7559\u7A7A\u8868\u793A\u6CBF\u7528 DSH \u7684\u9ED8\u8BA4\u503C\u3002\u4FEE\u6539\u540E\u9700\u91CD\u542F dsh \u624D\u751F\u6548\u3002",
     "g.autoMirror": "\u81EA\u52A8\u955C\u50CF\u4F1A\u8BDD",
@@ -596,7 +603,31 @@ var LOCALES = {
     "o.en": "\u82F1\u6587",
     "o.full": "\u5168\u90E8\u8FC7\u7A0B",
     "o.important": "\u5173\u952E\u8282\u70B9",
-    "o.result": "\u4EC5\u6700\u7EC8\u7ED3\u679C"
+    "o.result": "\u4EC5\u6700\u7EC8\u7ED3\u679C",
+    "o.shared": "\u5171\u4EAB\u4E00\u4E2A\u4F1A\u8BDD",
+    "o.per-user": "\u6BCF\u4F4D\u6210\u5458\u72EC\u7ACB\u4F1A\u8BDD",
+    "doctor.title": "\u8FDE\u63A5\u4F53\u68C0",
+    "doctor.run": "\u8FD0\u884C\u4F53\u68C0",
+    "doctor.running": "\u6B63\u5728\u68C0\u67E5\u2026",
+    "doctor.note": "\u68C0\u67E5\u5F53\u524D\u914D\u7F6E\u4E0E\u8FD0\u884C\u72B6\u6001\uFF1A\u542F\u7528\u7684\u6E20\u9053\u3001\u8FDE\u63A5\u3001\u9ED8\u8BA4\u6A21\u578B\u3001\u5DE5\u4F5C\u76EE\u5F55\u548C\u72B6\u6001\u76EE\u5F55\u3002\u4E0D\u4F1A\u53D1\u9001\u6D4B\u8BD5\u6D88\u606F\u3002",
+    "doctor.error": "\u4F53\u68C0\u8BF7\u6C42\u5931\u8D25\uFF1A",
+    "doctor.ok": "\u6CA1\u6709\u53D1\u73B0\u963B\u65AD\u95EE\u9898\u3002",
+    "doctor.problems": "\u6709 {n} \u9879\u9700\u8981\u5904\u7406\u3002",
+    "doctor.status.pass": "\u901A\u8FC7",
+    "doctor.status.warn": "\u6CE8\u610F",
+    "doctor.status.fail": "\u5931\u8D25",
+    "doctor.status.unknown": "\u672A\u77E5",
+    "doctor.check.channels": "\u5DF2\u542F\u7528\u6E20\u9053",
+    "doctor.check.channel": "\u6E20\u9053",
+    "doctor.check.team": "\u56E2\u961F\u6240\u6709\u8005",
+    "doctor.check.model": "\u9ED8\u8BA4\u6A21\u578B",
+    "doctor.check.workspace": "\u5DE5\u4F5C\u76EE\u5F55",
+    "doctor.check.stateDir": "\u72B6\u6001\u76EE\u5F55",
+    "doctor.team.noOwner": "\u56E2\u961F\u6A21\u5F0F\u9700\u8981\u5728 allowUsers \u4E2D\u81F3\u5C11\u914D\u7F6E\u4E00\u4F4D\u6240\u6709\u8005",
+    "doctor.team.uncovered": "\u4EE5\u4E0B\u6E20\u9053\u6CA1\u6709\u914D\u7F6E\u6240\u6709\u8005\uFF1A{list}",
+    "doctor.channels.none": "\u6CA1\u6709\u542F\u7528\u4EFB\u4F55\u6E20\u9053",
+    "doctor.detail.none": "\u672A\u914D\u7F6E",
+    "doctor.channel.unverified": "\u8FD0\u884C\u4E2D\uFF08\u65E0\u8FDE\u63A5\u63A2\u9488\uFF0C\u672A\u9A8C\u8BC1\uFF09"
   },
   en: {
     title: "dsh-connect",
@@ -744,6 +775,10 @@ var LOCALES = {
     "g.allowUsers.hint": "One user id per line; leave empty to allow everyone. A change takes effect after dsh restarts.",
     "g.allowChats": "Allowed chats",
     "g.allowChats.hint": "One chat id per line; leave empty to allow every chat. A change takes effect after dsh restarts.",
+    "g.teamMode": "Team mode",
+    "g.teamMode.hint": "When on, users in allowUsers are owners and can send /invite to bring in colleagues. Invited members are stored in stateDir/team.json and survive restarts. This turns off \u201Cempty allowUsers = everyone allowed\u201D; a change takes effect after dsh restarts.",
+    "g.groupSessionMode": "Group session isolation",
+    "g.groupSessionMode.hint": "\u201CShared\u201D keeps the original behaviour: one session for the whole group. \u201CPer user\u201D gives each member their own session and context (outbound messages still go to the same group). A change takes effect after dsh restarts.",
     "g.agentPreset": "Agent preset",
     "g.agentPreset.hint": "The preset new sessions use by default; leave empty for the DSH default. A change takes effect after dsh restarts.",
     "g.autoMirror": "Mirror sessions",
@@ -782,7 +817,31 @@ var LOCALES = {
     "o.en": "English",
     "o.full": "Everything",
     "o.important": "Key milestones",
-    "o.result": "Final result only"
+    "o.result": "Final result only",
+    "o.shared": "Shared session",
+    "o.per-user": "Separate session per member",
+    "doctor.title": "Connection check",
+    "doctor.run": "Run check",
+    "doctor.running": "Checking\u2026",
+    "doctor.note": "Checks the current config and live state: enabled channels, connections, default model, workspace and state directory. It sends no test messages.",
+    "doctor.error": "Health request failed: ",
+    "doctor.ok": "No blocking problems found.",
+    "doctor.problems": "{n} item(s) need attention.",
+    "doctor.status.pass": "Pass",
+    "doctor.status.warn": "Warning",
+    "doctor.status.fail": "Failed",
+    "doctor.status.unknown": "Unknown",
+    "doctor.check.channels": "Enabled channels",
+    "doctor.check.channel": "Channel",
+    "doctor.check.team": "Team owners",
+    "doctor.check.model": "Default model",
+    "doctor.check.workspace": "Workspace",
+    "doctor.check.stateDir": "State directory",
+    "doctor.team.noOwner": "Team mode needs at least one owner in allowUsers",
+    "doctor.team.uncovered": "These channels have no configured owner: {list}",
+    "doctor.channels.none": "No channels are enabled",
+    "doctor.detail.none": "Not configured",
+    "doctor.channel.unverified": "Running (no transport probe; unverified)"
   }
 };
 var LOCALE_KEYS = Object.keys(LOCALES.zh);
@@ -952,6 +1011,9 @@ var STYLE = `
 .dsh-connect-settings .ds-onboard-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
 .dsh-connect-settings .ds-onboard-btn{align-self:flex-start}
 .dsh-connect-settings .ds-onboard a{color:var(--ds-accent);word-break:break-all}
+.dsh-connect-settings .ds-doctor-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:4px}
+.dsh-connect-settings .ds-doctor-wrap{list-style:none}
+.dsh-connect-settings .ds-doctor-item{display:flex;flex-wrap:wrap;align-items:baseline;gap:6px;font-size:12px;line-height:1.5}
 .dsh-connect-settings .ds-status{font-size:12px;color:var(--ds-muted)}
 `;
 function injectStyles() {
@@ -1281,6 +1343,52 @@ function renderIssue(issue, t) {
     h("span", null, tr(t, `w.${issue.code}`, issue.code))
   );
 }
+function renderDoctorCheck(check, t) {
+  const subject = check.subject === void 0 ? "" : check.id === "channel" ? ` ${tr(t, `channel.${check.subject}`, check.subject)}` : ` ${check.subject}`;
+  const label = `${tr(t, `doctor.check.${check.id}`, check.id)}${subject}`;
+  let detail = check.detail;
+  if (check.id === "team" && check.detail === "no-owner") detail = t("doctor.team.noOwner");
+  else if (check.id === "team" && check.detail !== void 0) {
+    detail = tr(t, "doctor.team.uncovered", "{list}").replace("{list}", check.detail);
+  } else if (check.id === "channels" && check.detail === "none") detail = t("doctor.channels.none");
+  else if (check.id === "channel" && check.detail === "running-unverified") detail = t("doctor.channel.unverified");
+  else if (detail === "none") detail = t("doctor.detail.none");
+  const status = tr(t, `doctor.status.${check.status}`, check.status);
+  const statusClass = check.status === "pass" ? " ds-badge-ok" : check.status === "fail" || check.status === "warn" ? " ds-badge-warn" : "";
+  return h(
+    "div",
+    { className: "ds-doctor-item", "data-status": check.status },
+    h("span", { className: `ds-badge${statusClass}` }, status),
+    h("span", null, label),
+    detail === void 0 || detail === "" ? null : h("code", { className: "ds-issue-reason" }, detail)
+  );
+}
+function renderDoctor(doctor, t, onRun) {
+  const busy = doctor?.running === true;
+  const report = doctor?.report;
+  const checks = report?.checks ?? [];
+  const failures = checks.filter((check) => check.status === "fail").length;
+  const summary = report === void 0 ? null : failures === 0 ? t("doctor.ok") : tr(t, "doctor.problems", "{n}").replace("{n}", String(failures));
+  return h(
+    "section",
+    { className: "ds-card ds-doctor" },
+    h(
+      "div",
+      { className: "ds-onboard-row" },
+      h("h4", { className: "ds-card-title" }, t("doctor.title")),
+      h("button", {
+        type: "button",
+        className: "ds-btn ds-doctor-btn",
+        disabled: busy,
+        onClick: onRun
+      }, busy ? t("doctor.running") : t("doctor.run"))
+    ),
+    h("p", { className: "ds-hint ds-doctor-note" }, t("doctor.note")),
+    doctor?.error === void 0 ? null : h("p", { className: "ds-issue" }, `${t("doctor.error")}${doctor.error}`),
+    checks.length === 0 ? null : h("ul", { className: "ds-doctor-list" }, ...checks.map((check, index) => h("li", { key: `doctor-${index}`, className: "ds-doctor-wrap" }, renderDoctorCheck(check, t)))),
+    summary === null ? null : h("p", { className: "ds-status" }, summary)
+  );
+}
 var MODEL_GROUP = "g.group.agent";
 function renderModelRow(t, agentModel) {
   return h(
@@ -1341,6 +1449,7 @@ function ConnectSettingsTab({ rpcCall, t }) {
   const [notices, setNotices] = React.useState([]);
   const [onboarding, setOnboarding] = React.useState(null);
   const [viewOverride, setViewOverride] = React.useState(null);
+  const [doctor, setDoctor] = React.useState(null);
   const rpc = (endpoint, payload) => rpcCall(endpoint, payload);
   React.useEffect(() => {
     let alive = true;
@@ -1389,6 +1498,7 @@ function ConnectSettingsTab({ rpcCall, t }) {
     const carried = (snap === void 0 ? notices : snapshotIssues(snap, [...warnings])).filter((n) => n.kind !== "saveFailed");
     setNotices([...carried, ...failures]);
     setStatus(failures.length > 0 ? "error" : "saved");
+    setDoctor(null);
   };
   const onOnboard = async () => {
     setOnboarding({ busy: true });
@@ -1412,12 +1522,24 @@ function ConnectSettingsTab({ rpcCall, t }) {
         setNotices(snapshotIssues(snap));
       } catch {
       }
+      setDoctor(null);
     }
   };
   const onOnboardCancel = async () => {
     try {
       setOnboarding(await callRpc(rpc, "onboarding.cancel", {}));
     } catch {
+    }
+  };
+  const onDoctor = async () => {
+    const token = /* @__PURE__ */ Symbol("doctor-request");
+    setDoctor({ running: true, token });
+    try {
+      const report = await callRpc(rpc, "doctor.run", {});
+      setDoctor((current) => current?.token === token ? { report, token } : current);
+    } catch (error) {
+      const message = rpcReason(error) ?? String(error);
+      setDoctor((current) => current?.token === token ? { error: message, token } : current);
     }
   };
   const setChannels = (ch, on) => {
@@ -1570,6 +1692,7 @@ function ConnectSettingsTab({ rpcCall, t }) {
         h("div", { className: "ds-status" }, form.live ? t("livePlane") : t("filePlane"))
       )
     ],
+    renderDoctor(doctor, t, onDoctor),
     // Last child of the root, not of a card: `position:sticky` pins to the
     // nearest scrollport only while its containing block is the scrolled box.
     // Nested in the defaults card it could never move outside that card, so it

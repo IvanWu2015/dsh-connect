@@ -8,9 +8,11 @@ import {
   encodeMessageRef,
   decodeMessageRef,
   isBotMentioned,
+  normalizeTelegramCommandText,
   TelegramAdapter,
 } from "../lib/channels/telegram/index.js";
 import { TelegramClient, telegramFileMethod } from "../lib/channels/telegram/client.js";
+import { userScopedChatKey } from "../lib/chat-key.js";
 
 test("escapeHtml escapes & < >", () => {
   assert.equal(escapeHtml("a & b < c > d"), "a &amp; b &lt; c &gt; d");
@@ -67,6 +69,13 @@ test("isBotMentioned: @mention of the bot's username counts, other mentions do n
   const msgWith = (entities) => ({ ...base, entities });
   assert.equal(isBotMentioned(msgWith([entityAt(6, 6)]), base.text, "mybot", 999), true);
   assert.equal(isBotMentioned(msgWith([entityAt(6, 6)]), base.text, "otherbot", 999), false);
+});
+
+test("isBotMentioned: an explicit command for another bot is not ours even in a reply", () => {
+  const base = { message_id: 1, chat: { id: 1, type: "group" }, text: "/invite@otherbot 60" };
+  const replyToBot = { ...base, reply_to_message: { message_id: 0, chat: { id: 1, type: "group" }, from: { id: 999, is_bot: true } } };
+  assert.equal(isBotMentioned(replyToBot, base.text, "mybot", 999), false);
+  assert.equal(isBotMentioned(replyToBot, base.text, undefined, 999), false, "unknown bot identity must not claim another bot's explicit command");
 });
 
 test("buildInlineKeyboard groups options into rows", () => {
@@ -227,6 +236,27 @@ async function* chunksOf(...parts) {
   for (const part of parts) yield part;
 }
 
+test("telegram adapter: /join with an attachment reaches invite redemption without downloading", async () => {
+  const isAllowed = (_channel, _chat, sender, text) => sender === "7" || (typeof text === "string" && text.startsWith("/join "));
+  const { adapter, calls } = makeAdapter({ isAllowed });
+  const seen = collecting(adapter);
+  await feed(adapter, {
+    update_id: 1,
+    message: {
+      message_id: 99,
+      chat: { id: 42, type: "private" },
+      from: { id: 999, is_bot: false, username: "invitee" },
+      caption: "/join ABCD-EFGH",
+      photo: [{ file_id: "large-photo", file_unique_id: "unique-photo" }],
+    },
+  });
+  assert.equal(seen.length, 1, "the join command was dropped");
+  assert.equal(seen[0].text, "/join ABCD-EFGH");
+  assert.equal(seen[0].images, undefined);
+  assert.equal(seen[0].files, undefined);
+  assert.equal(calls.filter((call) => call.method === "downloadFileToTemp").length, 0, "an unauthenticated /join downloaded its attachment");
+});
+
 test("telegram adapter: a p2p text message normalizes to exactly the inbound shape", async () => {
   const { adapter } = makeAdapter();
   const seen = collecting(adapter);
@@ -318,6 +348,91 @@ test("telegram adapter: group messages are gated on a mention of this bot", asyn
   const openSeen = collecting(open.adapter);
   await feed(open.adapter, { update_id: 1, message: textMessage({ chat: GROUP_CHAT, text: "no mention" }) });
   assert.equal(openSeen.length, 1);
+});
+
+test("telegram adapter: concurrent per-user group prompts keep independent owners and generations", async () => {
+  const { adapter, calls } = makeAdapter({ requireMention: false });
+  const group = "-100777";
+  const a = adapter.promptChoice(
+    { chatKey: userScopedChatKey(group, "111"), chatType: "group", senderKey: "111" },
+    { title: "Alice", ownerKey: "111", options: [{ id: "a", label: "A" }] },
+    undefined, undefined, undefined, { id: "alice-prompt", senderKey: "111" },
+  );
+  const b = adapter.promptChoice(
+    { chatKey: userScopedChatKey(group, "222"), chatType: "group", senderKey: "222" },
+    { title: "Bob", ownerKey: "222", options: [{ id: "b", label: "B" }] },
+    undefined, undefined, undefined, { id: "bob-prompt", senderKey: "222" },
+  );
+  await new Promise((resolve) => setImmediate(resolve));
+  const sent = calls.filter((call) => call.method === "sendMessage");
+  assert.equal(sent.length, 2);
+  assert.equal(adapter["pendingChoices"].size, 2, "publishing Bob's prompt retired Alice's live prompt");
+  for (const [port, sender] of [[a, 111], [b, 222]]) {
+    let settled = false;
+    void port.then(() => { settled = true; });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(settled, false, `${sender}'s prompt settled before its own tap`);
+  }
+  const tap = async (message, sender, updateId) => {
+    await feed(adapter, { update_id: updateId, callback_query: {
+      id: `query-${updateId}`, from: { id: sender }, data: message.opts.reply_markup.inline_keyboard.flat()[0].callback_data,
+      message: { chat: { id: Number(group), type: "supergroup" }, message_id: message.messageId },
+    } });
+  };
+  await tap(sent[0], 222, 1); // Bob cannot answer Alice's button.
+  await tap(sent[1], 222, 2);
+  assert.deepEqual(await b, { choice: "b", messageId: `${group}:${sent[1].messageId}` });
+  let aSettled = false;
+  void a.then(() => { aSettled = true; });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(aSettled, false, "Bob's tap affected Alice's prompt");
+  await tap(sent[0], 111, 3);
+  assert.deepEqual(await a, { choice: "a", messageId: `${group}:${sent[0].messageId}` });
+  await adapter.stop();
+});
+
+test("telegram adapter: group @mention wrappers are removed from slash commands, not ordinary text", async () => {
+  assert.equal(normalizeTelegramCommandText("@mybot /join ABCD-EFGH"), "/join ABCD-EFGH");
+  assert.equal(normalizeTelegramCommandText("@mybot /invite 60"), "/invite 60");
+  assert.equal(normalizeTelegramCommandText("/join@mybot ABCD-EFGH"), "/join ABCD-EFGH");
+  assert.equal(normalizeTelegramCommandText("  /quota bob 1000  "), "/quota bob 1000");
+  // Ordinary chat text keeps its mention; only command-shaped text changes.
+  assert.equal(normalizeTelegramCommandText("@mybot hello"), "@mybot hello");
+  assert.equal(normalizeTelegramCommandText("hello @mybot"), "hello @mybot");
+
+  const GROUP_CHAT = { id: 51, type: "supergroup" };
+  const mention = { type: "mention", offset: 0, length: 6 };
+  const { adapter } = makeAdapter();
+  adapter["botUsername"] = "mybot";
+  adapter["botId"] = 999;
+  const seen = collecting(adapter);
+
+  await feed(adapter, {
+    update_id: 1,
+    message: textMessage({ chat: GROUP_CHAT, text: "@mybot /join ABCD-EFGH", entities: [mention] }),
+  });
+  // The standard Bot API spelling uses a bot_command entity, not a mention entity.
+  await feed(adapter, {
+    update_id: 2,
+    message: textMessage({
+      message_id: 102,
+      chat: GROUP_CHAT,
+      text: "/invite@mybot 60",
+      entities: [{ type: "bot_command", offset: 0, length: 13 }],
+    }),
+  });
+  assert.deepEqual(seen.map((msg) => msg.text), ["/join ABCD-EFGH", "/invite 60"]);
+
+  // Another bot's command mention is not this bot's mention.
+  const other = makeAdapter();
+  other.adapter["botUsername"] = "mybot";
+  other.adapter["botId"] = 999;
+  const otherSeen = collecting(other.adapter);
+  await feed(other.adapter, {
+    update_id: 1,
+    message: textMessage({ chat: GROUP_CHAT, text: "/invite@someoneelse 60" }),
+  });
+  assert.deepEqual(otherSeen, []);
 });
 
 test("telegram adapter: a message with neither text nor media starts no turn", async () => {

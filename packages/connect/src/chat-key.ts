@@ -38,3 +38,16 @@ export function baseChatId(chatKey: string): string {
   const sep = chatKey.indexOf(THREAD_SEP);
   return sep === -1 ? chatKey : chatKey.slice(0, sep);
 }
+
+/**
+ * Per-sender conversation key used by `groupSessionMode: "per-user"`.
+ *
+ * It deliberately uses the existing `:thread=` scope shape: every adapter's
+ * outbound path already strips from that separator back to the physical chat
+ * id, and the interaction bridge's expired-card recovery looks for the same
+ * `chatId:thread=` prefix. The sender is URI-encoded so the key stays opaque
+ * even when a platform id contains punctuation.
+ */
+export function userScopedChatKey(chatKey: string, senderKey: string): string {
+  return `${chatKey}${THREAD_SEP}user=${encodeURIComponent(senderKey)}`;
+}

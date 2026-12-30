@@ -2,6 +2,36 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {FeishuAdapter} from '../lib/channels/feishu/adapter.js';
 
+test('Feishu rechecks the current channel allowlist before accepting a live card tap', async () => {
+  const allowed = new Set(['ou_owner']);
+  const adapter = new FeishuAdapter({appId:'test',appSecret:'test',transport:'websocket'}, undefined,
+    (_channel, _chat, sender) => allowed.has(sender));
+  const handlers = {};
+  adapter.channel = {
+    on(kind, fn) { handlers[kind] = fn; },
+    async connect() {}, async disconnect() {}, async updateCard() {},
+    async send() { return {messageId:'om_live'}; },
+  };
+  await adapter.start();
+  try {
+    const choice = adapter.promptChoice({chatKey:'oc_chat',chatType:'group',senderKey:'ou_owner'},
+      {title:'Approve',options:[{id:'approval:allow',label:'Allow'},{id:'approval:reject',label:'Reject'}]},
+      undefined,undefined,undefined,{senderKey:'ou_owner'});
+    await new Promise(resolve => setImmediate(resolve));
+    // The member is kicked while the card is still visible and owned.
+    allowed.delete('ou_owner');
+    handlers.cardAction({chatId:'oc_chat',messageId:'om_live',operator:{openId:'ou_owner'},action:{tag:'button',value:{choice:'approval:allow'}}});
+    let settled = false;
+    void choice.then(() => { settled = true; });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(settled,false,'a revoked member resolved a live approval card');
+    assert.equal(adapter.pendingChoices.size,1);
+  } finally {
+    await adapter.stop();
+    for (const timer of adapter['staleTimers']) clearTimeout(timer);
+  }
+});
+
 test('Feishu prompt stays live through a foreign or operator-less button callback', async () => {
   const adapter = new FeishuAdapter({appId:'test',appSecret:'test',transport:'websocket'});
   const handlers = {}, sent = [];

@@ -5,6 +5,7 @@
  * file free of imports from the runner so it can be shared by any module.
  * @module dsh-connect/i18n
  */
+import type { DoctorCheck } from "./doctor.js";
 
 export type Language = "zh" | "en";
 
@@ -197,6 +198,7 @@ export interface Messages {
   chatCleared: string;
   stopRequested: string;
   sessionSwitched(title: string): string;
+  sessionAccessDenied: string;
   modelSet(name: string): string;
   reasoningSet(name: string): string;
   languageAlready(name: string): string;
@@ -391,6 +393,80 @@ export interface Messages {
   helpRemind: string;
   helpSend: string;
   helpBroadcast: string;
+
+  // Team mode (`/invite`, `/join`, `/members`, `/usage`, `/quota`).
+  teamRoleOwner: string;
+  teamRoleAdmin: string;
+  teamRoleMember: string;
+  teamDisabled: string;
+  teamUnavailable: string;
+  teamAdminOnly: string;
+  teamOwnerOnly: string;
+  teamNotPersisted: string;
+  teamInviteFailed: string;
+  teamInviteUsage: string;
+  teamInviteCreated(code: string, minutes: number, role: string): string;
+  teamJoinUsage: string;
+  teamJoinInvalid: string;
+  teamJoinSuccess(role: string): string;
+  teamMembersEmpty: string;
+  teamMembersHeader(count: number): string;
+  teamMemberLine(role: string, user: string, tokens: string, turns: number, limit?: string): string;
+  teamMemberLineRoster(role: string, user: string): string;
+  teamKickUsage: string;
+  teamConfigOwned(user: string): string;
+  teamNotMember(user: string): string;
+  teamKicked(user: string): string;
+  teamRoleUsage: string;
+  teamRoleChanged(user: string, role: string): string;
+  teamUsageUsage: string;
+  teamUsageEmpty(days: number): string;
+  teamUsageHeader(days: number, count: number): string;
+  teamUsageLine(user: string, tokens: string, turns: number, limit?: string): string;
+  teamQuotaUsage: string;
+  teamQuotaLine(user: string, tokens: string, turns: number, limit?: string): string;
+  teamQuotaSet(user: string, limit: string): string;
+  teamQuotaCleared(user: string): string;
+  teamOwnerNoQuota(user: string): string;
+  teamQuotaExceeded(used: string, limit: string): string;
+  presentedFileSent(path: string, description?: string): string;
+  presentedFileFailed(path: string, detail: string): string;
+  presentedFilesUnsupported(list: string): string;
+  actionCardVerbEnable: string;
+  actionCardVerbApprove: string;
+  actionCardVerbCreate: string;
+  actionCardVerbRetry: string;
+  actionCardVerbUndo: string;
+  actionCardVerbRestore: string;
+  actionCardVerbCancel: string;
+  actionCardDismiss: string;
+  actionCardFooter: string;
+  actionCardWebOnly(title: string, brief: string): string;
+  actionCardAdminOnly(title: string): string;
+  actionCardAccepted(title: string): string;
+  actionCardSettled(title: string, phase: string): string;
+  actionCardRestartRequired: string;
+  actionCardRefused(title: string, reason: string): string;
+  actionCardUnconfirmed(title: string, reason: string): string;
+  actionCardFailed(title: string, detail: string): string;
+  actionCardPhase(phase: string): string;
+  helpInvite: string;
+  helpInviteAdmin: string;
+  helpJoin: string;
+  helpMembers: string;
+  helpKick: string;
+  helpRole: string;
+  helpUsage: string;
+  helpQuota: string;
+
+  // `/doctor` + the settings-pane connection health check.
+  doctorHeader: string;
+  doctorUnavailable: string;
+  doctorSummaryOk: string;
+  doctorSummaryProblems(count: number): string;
+  doctorChannelUnverified: string;
+  doctorLine(check: DoctorCheck): string;
+  helpDoctor: string;
 }
 
 const zh: Messages = {
@@ -546,6 +622,7 @@ const zh: Messages = {
   chatCleared: "会话已清空。",
   stopRequested: "已请求停止当前任务。",
   sessionSwitched: (title) => `✅ 已切换到会话：${title}`,
+  sessionAccessDenied: "⛔ 该会话不属于你在这个聊天中的独立会话范围，不能切换。",
   modelSet: (name) => `✅ 已切换模型：${name}`,
   reasoningSet: (name) => `✅ 已设置推理强度：${name}`,
   languageAlready: (name) => `当前已是${name}，无需切换。`,
@@ -736,6 +813,121 @@ const zh: Messages = {
   helpRemind: "设置定时提醒（例如 /remind 10m 休息一下）",
   helpSend: "发送工作区里的文件（图片 / 文件 / 音频 / 视频）",
   helpBroadcast: "向所有已绑定的会话群发一条消息（仅管理员）",
+  teamRoleOwner: "所有者（配置）",
+  teamRoleAdmin: "管理员",
+  teamRoleMember: "成员",
+  teamDisabled: "团队模式未开启。请在 dsh-connect 的通用设置里打开「团队模式」（或配置 teamMode: true），重启 dsh 后使用。",
+  teamUnavailable: "团队状态存储不可用。请检查 stateDir/team.json 是否可读写。",
+  teamAdminOnly: "只有管理员或所有者可以执行这个操作。",
+  teamOwnerOnly: "只有所有者（allowUsers 中配置的用户）可以执行这个操作。",
+  teamNotPersisted: "⚠️ 团队状态尚未写入文件，目前只在内存中生效。存储恢复后的后续保存可能一并写入；若在那之前退出进程，本次变更会丢失。",
+  teamInviteFailed: "无法创建邀请码：团队状态文件不可写或不可读。",
+  teamInviteUsage: "用法：/invite [分钟] 或 /invite-admin [分钟]；分钟数必须是正整数。",
+  teamInviteCreated: (code, minutes, role) =>
+    `🎟️ 邀请码：${code}\n有效期 ${minutes} 分钟，仅可使用一次。新成员在机器人会话里发送 /join ${code} 即可加入（身份：${role}）。`,
+  teamJoinUsage: "用法：/join <邀请码>",
+  teamJoinInvalid: "❌ 邀请码无效、已过期或已使用。请向管理员要一个新的邀请码。",
+  teamJoinSuccess: (role) => `✅ 已加入团队，你的身份是：${role}。现在可以直接发消息了。`,
+  teamMembersEmpty: "还没有配置成员。",
+  teamMembersHeader: (count) => `👥 团队成员（${count}）：`,
+  teamMemberLine: (role, user, tokens, turns, limit) =>
+    `- ${role} · ${user} · 今日 ${tokens} tokens / ${turns} 轮${limit === undefined ? "" : ` · 每日上限 ${limit}`}`,
+  teamMemberLineRoster: (role, user) => `- ${role} · ${user}`,
+  teamKickUsage: "用法：/kick <用户 ID>（仅所有者可用）",
+  teamConfigOwned: (user) => `${user} 是配置中的所有者，只能通过配置的 allowUsers 移除。`,
+  teamNotMember: (user) => `${user} 不是已加入的团队成员。`,
+  teamKicked: (user) => `✅ 已移除成员 ${user}。`,
+  teamRoleUsage: "用法：/role <用户 ID> <admin|member>",
+  teamRoleChanged: (user, role) => `✅ 已将 ${user} 设为${role}。`,
+  teamUsageUsage: "用法：/usage [1-90 天]",
+  teamUsageEmpty: (days) => `最近 ${days} 天没有用量记录。`,
+  teamUsageHeader: (days, count) => `📊 用量（最近 ${days} 天，${count} 人，按输入+输出 token 计）：`,
+  teamUsageLine: (user, tokens, turns, limit) =>
+    `- ${user} · ${tokens} tokens · ${turns} 轮${limit === undefined ? "" : ` · 每日上限 ${limit}`}`,
+  teamQuotaUsage: "用法：/quota 查看自己；/quota <用户> 查看他人；/quota <用户> <tokens|off> 设置每日上限（管理员）。",
+  teamQuotaLine: (user, tokens, turns, limit) =>
+    `📚 ${user} 今日已用 ${tokens} tokens（${turns} 轮），${limit === undefined ? "未设置每日上限" : `每日上限 ${limit}`}。`,
+  teamQuotaSet: (user, limit) => `✅ ${user} 的每日 token 上限已设为 ${limit}。`,
+  teamQuotaCleared: (user) => `✅ 已取消 ${user} 的每日 token 上限。`,
+  teamOwnerNoQuota: (user) => `${user} 是配置中的所有者，不受每日 token 上限约束；额度只对通过 /invite 加入的成员生效。`,
+  teamQuotaExceeded: (used, limit) => `🚫 今日用量已达上限：${used} / ${limit} tokens。管理员可以用 /quota 调整额度，或明天再试。`,
+  presentedFileSent: (path, description) => `📎 已交付：${path}${description === undefined || description === "" ? "" : ` — ${description}`}`,
+  presentedFileFailed: (path, detail) => `❌ 交付文件失败（${path}）：${detail}`,
+  presentedFilesUnsupported: (list) => `当前通道不能发送文件，以下是 Agent 交付的文件：\n${list}`,
+  actionCardVerbEnable: "启用",
+  actionCardVerbApprove: "允许构建脚本并重试",
+  actionCardVerbCreate: "创建",
+  actionCardVerbRetry: "重试",
+  actionCardVerbUndo: "撤销",
+  actionCardVerbRestore: "恢复",
+  actionCardVerbCancel: "取消",
+  actionCardDismiss: "暂不",
+  actionCardFooter: "点击按钮执行；操作由 DSH 宿主校验并记录。",
+  actionCardWebOnly: (title, brief) =>
+    `🧩 可选操作：${title}\n${brief}\n\n这是 DSH 的操作卡片；聊天端暂不支持这类操作，请在 DSH Web 中查看并操作。`,
+  actionCardAdminOnly: (title) => `🛡️ 操作卡片「${title}」涉及宿主配置，只有团队所有者或管理员可以在聊天里执行；请联系管理员或在 DSH Web 中处理。`,
+  actionCardAccepted: (title) => `✅ 已开始「${title}」。它会在后台继续，结果可在 DSH Web 的操作卡片中查看。`,
+  actionCardSettled: (title, phase) => `✅ 「${title}」：${phase}`,
+  actionCardRestartRequired: "应用这个变更需要重启 dsh 才会生效。",
+  actionCardRefused: (title, reason) => `⚠️ 「${title}」未执行：${reason}`,
+  actionCardUnconfirmed: (title, reason) => `⚠️ 「${title}」的结果尚未确认：${reason}。可在 DSH Web 中重试。`,
+  actionCardFailed: (title, detail) => `❌ 「${title}」执行失败：${detail}`,
+  actionCardPhase: (phase) => {
+    switch (phase) {
+      case "enabled": return "已启用";
+      case "already-enabled": return "已经是启用状态";
+      case "failed": return "失败";
+      case "unconfirmed": return "结果未确认";
+      case "creating": return "创建中";
+      case "installing": return "安装中";
+      case "cancelled": return "已取消";
+      case "installed":
+      case "kept": return "已安装";
+      case "removed": return "已移除";
+      case "interrupted": return "已中断";
+      case "dismissed": return "已忽略";
+      default: return phase;
+    }
+  },
+  helpInvite: "生成一个一次性、限时的入群邀请码（管理员，默认 30 分钟，可设 1–10080 分钟）",
+  helpInviteAdmin: "生成一个管理员邀请码（仅所有者可用）",
+  helpJoin: "用邀请码加入团队（新成员可用）",
+  helpMembers: "查看团队成员、角色与今日用量",
+  helpKick: "移除一个已加入的成员（仅所有者）",
+  helpRole: "设置成员角色（仅所有者）：/role <用户> admin|member",
+  helpUsage: "查看团队或个人用量（管理员看所有人，成员只看自己）",
+  helpQuota: "查看或设置每日 token 上限（管理员可设置）",
+  helpDoctor: "运行连接体检：渠道、模型、工作目录与状态",
+  doctorHeader: "🩺 连接体检：",
+  doctorUnavailable: "连接体检暂不可用（宿主尚未接入探针）。",
+  doctorSummaryOk: "✅ 没有发现阻断问题。",
+  doctorSummaryProblems: (count) => `⚠️ 发现 ${count} 项需要处理的问题。`,
+  doctorChannelUnverified: "运行中（无连接探针，未验证）",
+  doctorLine: (check) => {
+    const icon = check.status === "pass" ? "✅" : check.status === "warn" ? "⚠️" : check.status === "fail" ? "❌" : "❓";
+    const labels: Record<string, string> = {
+      channels: "已启用渠道",
+      team: "团队所有者",
+      model: "默认模型",
+      workspace: "工作目录",
+      stateDir: "状态目录",
+    };
+    if (check.id === "team" && check.detail === "no-owner") {
+      return `${icon} 团队所有者 — 未在 allowUsers 中配置所有者（团队模式需要）`;
+    }
+    if (check.id === "channels" && check.detail === "none") {
+      return `${icon} 已启用渠道 — 没有启用任何渠道`;
+    }
+    if (check.id === "team" && check.detail !== undefined && check.detail !== "") {
+      return `${icon} 团队所有者 — 以下渠道没有所有者：${check.detail}`;
+    }
+    const label = check.id === "channel" ? `渠道 ${check.subject ?? ""}` : labels[check.id] ?? check.id;
+    const shownDetail = check.detail === "running-unverified" ? "运行中（无连接探针，未验证）" : check.detail;
+    const detail = shownDetail !== undefined && shownDetail !== ""
+      ? ` — ${shownDetail}`
+      : check.id === "channel" && check.status === "pass" ? " — 运行中" : "";
+    return `${icon} ${label}${detail}`;
+  },
 };
 
 const en: Messages = {
@@ -891,6 +1083,7 @@ const en: Messages = {
   chatCleared: "Conversation cleared.",
   stopRequested: "Stop requested for the current task.",
   sessionSwitched: (title) => `✅ Switched to session: ${title}`,
+  sessionAccessDenied: "⛔ That session is outside your own session scope for this chat.",
   modelSet: (name) => `✅ Model switched: ${name}`,
   reasoningSet: (name) => `✅ Reasoning effort set: ${name}`,
   languageAlready: (name) => `Already set to ${name}; no change needed.`,
@@ -1080,6 +1273,121 @@ const en: Messages = {
   helpRemind: "schedule a reminder (e.g. /remind 10m take a break)",
   helpSend: "send a file from the workspace (image / file / audio / video)",
   helpBroadcast: "send a message to every bound chat (admins only)",
+  teamRoleOwner: "Owner (configured)",
+  teamRoleAdmin: "Admin",
+  teamRoleMember: "Member",
+  teamDisabled: "Team mode is off. Turn on “Team mode” in dsh-connect general settings (or set teamMode: true in config) and restart dsh to use it.",
+  teamUnavailable: "Team state is unavailable. Check that stateDir/team.json is readable and writable.",
+  teamAdminOnly: "Only an admin or owner can do that.",
+  teamOwnerOnly: "Only an owner (a user listed in allowUsers) can do that.",
+  teamNotPersisted: "⚠️ The team state has not been written to disk and is live only in memory. A later save after storage recovers may commit it too; if the process exits before then, this change will be lost.",
+  teamInviteFailed: "Could not create an invite: the team state file is not writable or not readable.",
+  teamInviteUsage: "Usage: /invite [minutes] or /invite-admin [minutes]; minutes must be a positive integer.",
+  teamInviteCreated: (code, minutes, role) =>
+    `🎟️ Invite code: ${code}\nValid for ${minutes} minute(s), single use. A new member sends /join ${code} in a bot chat to join (role: ${role}).`,
+  teamJoinUsage: "Usage: /join <code>",
+  teamJoinInvalid: "❌ That invite is invalid, expired, or already used. Ask an admin for a new code.",
+  teamJoinSuccess: (role) => `✅ You joined the team as ${role}. You can send messages now.`,
+  teamMembersEmpty: "No members configured yet.",
+  teamMembersHeader: (count) => `👥 Team members (${count}):`,
+  teamMemberLine: (role, user, tokens, turns, limit) =>
+    `- ${role} · ${user} · today ${tokens} tokens / ${turns} turns${limit === undefined ? "" : ` · daily limit ${limit}`}`,
+  teamMemberLineRoster: (role, user) => `- ${role} · ${user}`,
+  teamKickUsage: "Usage: /kick <user id> (owners only)",
+  teamConfigOwned: (user) => `${user} is a configured owner; remove them from the configured allowUsers instead.`,
+  teamNotMember: (user) => `${user} is not a joined team member.`,
+  teamKicked: (user) => `✅ Removed member ${user}.`,
+  teamRoleUsage: "Usage: /role <user id> <admin|member>",
+  teamRoleChanged: (user, role) => `✅ ${user} is now ${role}.`,
+  teamUsageUsage: "Usage: /usage [1-90 days]",
+  teamUsageEmpty: (days) => `No usage recorded in the last ${days} day(s).`,
+  teamUsageHeader: (days, count) => `📊 Usage (last ${days} day(s), ${count} user(s), input + output tokens):`,
+  teamUsageLine: (user, tokens, turns, limit) =>
+    `- ${user} · ${tokens} tokens · ${turns} turns${limit === undefined ? "" : ` · daily limit ${limit}`}`,
+  teamQuotaUsage: "Usage: /quota shows yours; /quota <user> shows one user; /quota <user> <tokens|off> sets a daily limit (admins).",
+  teamQuotaLine: (user, tokens, turns, limit) =>
+    `📚 ${user} used ${tokens} tokens today (${turns} turns); ${limit === undefined ? "no daily limit" : `daily limit ${limit}`}.`,
+  teamQuotaSet: (user, limit) => `✅ Daily token limit for ${user} is now ${limit}.`,
+  teamQuotaCleared: (user) => `✅ Daily token limit for ${user} cleared.`,
+  teamOwnerNoQuota: (user) => `${user} is a configured owner and is exempt from daily token limits; limits apply only to invited members.`,
+  teamQuotaExceeded: (used, limit) => `🚫 Daily limit reached: ${used} / ${limit} tokens. An admin can adjust it with /quota, or try again tomorrow.`,
+  presentedFileSent: (path, description) => `📎 Delivered: ${path}${description === undefined || description === "" ? "" : ` — ${description}`}`,
+  presentedFileFailed: (path, detail) => `❌ Could not deliver file (${path}): ${detail}`,
+  presentedFilesUnsupported: (list) => `This channel cannot send files. Files declared by the agent:\n${list}`,
+  actionCardVerbEnable: "Enable",
+  actionCardVerbApprove: "Allow build scripts and retry",
+  actionCardVerbCreate: "Create",
+  actionCardVerbRetry: "Retry",
+  actionCardVerbUndo: "Undo",
+  actionCardVerbRestore: "Restore",
+  actionCardVerbCancel: "Cancel",
+  actionCardDismiss: "Not now",
+  actionCardFooter: "Tap a button to act; DSH validates and records the operation.",
+  actionCardWebOnly: (title, brief) =>
+    `🧩 Optional action: ${title}\n${brief}\n\nThis is a DSH action card. The chat bridge does not support this kind of action yet; open it in DSH Web to continue.`,
+  actionCardAdminOnly: (title) => `🛡️ Action card “${title}” changes host configuration and can be acted on in chat only by a team owner or admin. Contact an admin or use DSH Web.`,
+  actionCardAccepted: (title) => `✅ Started “${title}”. It continues in the background; follow the result in DSH Web's action card.`,
+  actionCardSettled: (title, phase) => `✅ “${title}”: ${phase}`,
+  actionCardRestartRequired: "This change takes effect after dsh is restarted.",
+  actionCardRefused: (title, reason) => `⚠️ “${title}” was not performed: ${reason}`,
+  actionCardUnconfirmed: (title, reason) => `⚠️ The outcome of “${title}” is unconfirmed: ${reason}. You can retry it in DSH Web.`,
+  actionCardFailed: (title, detail) => `❌ “${title}” failed: ${detail}`,
+  actionCardPhase: (phase) => {
+    switch (phase) {
+      case "enabled": return "enabled";
+      case "already-enabled": return "already enabled";
+      case "failed": return "failed";
+      case "unconfirmed": return "unconfirmed";
+      case "creating": return "creating";
+      case "installing": return "installing";
+      case "cancelled": return "cancelled";
+      case "installed":
+      case "kept": return "installed";
+      case "removed": return "removed";
+      case "interrupted": return "interrupted";
+      case "dismissed": return "dismissed";
+      default: return phase;
+    }
+  },
+  helpInvite: "create a single-use, expiring invite code (admins; default 30 min, 1–10080 allowed)",
+  helpInviteAdmin: "create an admin invite code (owners only)",
+  helpJoin: "join the team with an invite code (new members)",
+  helpMembers: "list team members, roles and today's usage",
+  helpKick: "remove a joined member (owners only)",
+  helpRole: "set a member's role (owners only): /role <user> admin|member",
+  helpUsage: "show team or personal usage (admins see everyone, members only themselves)",
+  helpQuota: "show or set the daily token limit (admins can set it)",
+  helpDoctor: "run a connection check: channels, model, workspace and state",
+  doctorHeader: "🩺 Connection check:",
+  doctorUnavailable: "Connection check is unavailable (the host has not wired a probe yet).",
+  doctorSummaryOk: "✅ No blocking problems found.",
+  doctorSummaryProblems: (count) => `⚠️ ${count} problem(s) need attention.`,
+  doctorChannelUnverified: "Running (no transport probe; unverified)",
+  doctorLine: (check) => {
+    const icon = check.status === "pass" ? "✅" : check.status === "warn" ? "⚠️" : check.status === "fail" ? "❌" : "❓";
+    const labels: Record<string, string> = {
+      channels: "Enabled channels",
+      team: "Team owners",
+      model: "Default model",
+      workspace: "Workspace",
+      stateDir: "State directory",
+    };
+    if (check.id === "team" && check.detail === "no-owner") {
+      return `${icon} Team owners — no owner configured in allowUsers (team mode requires one)`;
+    }
+    if (check.id === "channels" && check.detail === "none") {
+      return `${icon} Enabled channels — none enabled`;
+    }
+    if (check.id === "team" && check.detail !== undefined && check.detail !== "") {
+      return `${icon} Team owners — these channels have no owner: ${check.detail}`;
+    }
+    const label = check.id === "channel" ? `Channel ${check.subject ?? ""}` : labels[check.id] ?? check.id;
+    const shownDetail = check.detail === "running-unverified" ? "Running (no transport probe; unverified)" : check.detail;
+    const detail = shownDetail !== undefined && shownDetail !== ""
+      ? ` — ${shownDetail}`
+      : check.id === "channel" && check.status === "pass" ? " — running" : "";
+    return `${icon} ${label}${detail}`;
+  },
 };
 
 export function messages(lang: Language): Messages {

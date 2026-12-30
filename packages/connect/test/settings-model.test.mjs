@@ -163,7 +163,7 @@ test("GENERAL_FIELDS is the five groups, flattened, in render order", () => {
     "autoCompact", "autoCompactThresholdPct",
     "autoResume", "autoResumeIntervalMs",
     "workDir", "workspaces",
-    "allowUsers", "allowChats",
+    "allowUsers", "allowChats", "teamMode", "groupSessionMode",
     "agentPreset", "autoMirror", "streamHeartbeatMs",
   ]);
   assert.deepEqual(GENERAL_FIELDS, GENERAL_FIELD_GROUPS.flatMap((g) => g.fields));

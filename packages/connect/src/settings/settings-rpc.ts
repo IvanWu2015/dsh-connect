@@ -23,6 +23,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { OnboardingStatus } from "./feishu-onboarding.js";
 import type { ChannelConnectionStatus } from "./channel-status.js";
+import type { DoctorReport } from "../doctor.js";
 
 /** RPC channel the settings pane calls. */
 export const SETTINGS_RPC_CHANNEL = "/dsh-connect";
@@ -31,6 +32,7 @@ export const SETTINGS_RPC_CHANNEL = "/dsh-connect";
 export const SETTINGS_ENDPOINTS = Object.freeze([
   "settings.get", "settings.save", "credentials.save", "settings.status",
   "onboarding.start", "onboarding.status", "onboarding.cancel",
+  "doctor.run",
 ]);
 
 /** Error codes considered safe to surface verbatim to the browser. */
@@ -186,6 +188,8 @@ export interface SettingsService {
   onboardingStart?(channel: string): Promise<OnboardingStatus>;
   onboardingStatus?(): Promise<OnboardingStatus>;
   onboardingCancel?(): Promise<OnboardingStatus>;
+  /** Run the connection health checks shared with the `/doctor` chat command. */
+  doctor?(): Promise<DoctorReport>;
   status(): Promise<SettingsSnapshot>;
 }
 
@@ -239,6 +243,8 @@ export function createSettingsRpcHandler(service: SettingsService, log?: (messag
                 ? await onboardingStatusP(service)
                 : endpoint === "onboarding.cancel"
                   ? await onboardingCancelP(service)
+                  : endpoint === "doctor.run"
+                    ? await doctorP(service)
                   : await service.status();
       return { ok: true, value };
     } catch (error) {
@@ -295,6 +301,11 @@ async function onboardingCancelP(service: SettingsService): Promise<OnboardingSt
   return service.onboardingCancel();
 }
 
+async function doctorP(service: SettingsService): Promise<DoctorReport> {
+  if (typeof service.doctor !== "function") unsupported();
+  return service.doctor();
+}
+
 /** Endpoint segment accepted by a Connection RPC path (host-compatible). */
 const ENDPOINT_SEGMENT_PATTERN = /^[A-Za-z0-9_$.-]+$/;
 
@@ -311,7 +322,9 @@ interface ConnectionFence {
 interface PrefixRoute {
   kind: "prefix";
   path: string;
-  handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>;
+  /** DSH 0.4 WebServer admission policy. `required` needs an authenticated Peer. */
+  auth?: "required" | "anonymous" | "deny";
+  handler: (req: IncomingMessage, res: ServerResponse, peer?: unknown) => void | Promise<void>;
 }
 
 /** The `webServer` host service surface this module needs. */
@@ -495,6 +508,10 @@ export function installSettingsRpc(ctx: unknown, options: { service: SettingsSer
   const route: PrefixRoute = {
     kind: "prefix",
     path: SETTINGS_RPC_CHANNEL,
+    // DSH 0.4 removed Connection.requestRejection and defaults routes to
+    // required. Declare that policy explicitly so this settings/save/doctor
+    // surface cannot become anonymous by relying on an unwritten default.
+    auth: "required",
     handler: createSettingsHttpHandler(options.service, scope.connection, log),
   };
 

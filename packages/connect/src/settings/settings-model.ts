@@ -150,6 +150,8 @@ export const GENERAL_FIELD_GROUPS: readonly { title: string; fields: readonly Co
     fields: [
       { key: 'allowUsers', kind: 'list', label: 'allowUsers' },
       { key: 'allowChats', kind: 'list', label: 'allowChats' },
+      { key: 'teamMode', kind: 'boolean', label: 'teamMode' },
+      { key: 'groupSessionMode', kind: 'select', options: ['shared', 'per-user'], label: 'groupSessionMode' },
     ],
   },
   {

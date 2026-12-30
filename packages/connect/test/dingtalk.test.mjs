@@ -10,12 +10,34 @@ import {
   escapeHeader,
   unescapeHeader,
   normalizeBotMessage,
+  normalizeDingtalkCommandText,
   isAtMentioned,
   buildConnectBody,
   buildTextReplyBody,
   buildMarkdownReplyBody,
   DingtalkStreamAdapter,
 } from "../lib/channels/dingtalk/index.js";
+import { DingtalkChoices } from "../lib/channels/dingtalk/choice.js";
+
+test("DingTalk concurrent per-user group menus do not cancel or answer each other", async () => {
+  const menus = new DingtalkChoices(10_000);
+  const options = [{ id: "first", label: "First" }, { id: "second", label: "Second" }];
+  const send = async () => {};
+  try {
+    const alice = menus.prompt("111", "cid-group", options, undefined, send, undefined, undefined, "cid-group:thread=user=111");
+    const bob = menus.prompt("222", "cid-group", options, undefined, send, undefined, undefined, "cid-group:thread=user=222");
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(menus.pending.size, 2, "Bob's menu replaced Alice's live prompt");
+    assert.equal(menus.resolve("cid-group", "222", "2"), true);
+    assert.deepEqual(await bob, { choice: "second", messageId: "cid-group:2" });
+    let aliceSettled = false;
+    void alice.then(() => { aliceSettled = true; });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(aliceSettled, false, "Bob's answer settled Alice's prompt");
+    assert.equal(menus.resolve("cid-group", "111", "1"), true);
+    assert.equal((await alice).choice, "first");
+  } finally { menus.close(); }
+});
 
 test("signDingtalk produces a stable HMAC-SHA256 base64 signature", () => {
   const a = signDingtalk("SEC123", 1700000000000);
@@ -251,6 +273,13 @@ test("normalizeBotMessage maps gateway payloads to InboundMessage", () => {
   });
   assert.equal(group.chatType, "group");
   assert.equal(group.text, "@bot 任务");
+});
+
+test("DingTalk mention-prefixed slash commands normalize, ordinary text keeps its mention", () => {
+  assert.equal(normalizeDingtalkCommandText("@bot /join ABCD-EFGH"), "/join ABCD-EFGH");
+  assert.equal(normalizeDingtalkCommandText("  @_user_1 /invite 60  "), "/invite 60");
+  assert.equal(normalizeDingtalkCommandText("@bot hello /join ABCD-EFGH"), "@bot hello /join ABCD-EFGH");
+  assert.equal(normalizeDingtalkCommandText("/members"), "/members");
 });
 
 test("normalizeBotMessage drops unroutable payloads", () => {

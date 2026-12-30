@@ -137,6 +137,8 @@ export function scriptedAgent(id, plan = {}) {
     // tool lines are *suppressed* would pass vacuously — there would be nothing
     // to suppress.
     toolCalls = [],
+    // DSH 0.4 `present` declarations to emit as a durable session event.
+    presentedFiles = [],
     // Successive `todo/write` payloads, emitted in order before the answer. This is how
     // a test drives a decomposed task: each entry is one write, so a plan that is revised
     // mid-turn produces several.
@@ -202,6 +204,9 @@ export function scriptedAgent(id, plan = {}) {
       if (context) emit("request/context", { provider: "harness-provider", model: "harness-model", contextWindow });
       for (const tool of toolCalls) {
         emit("tool/call", { name: tool, arguments: JSON.stringify({ description: `${tool} running` }) });
+      }
+      if (presentedFiles.length > 0) {
+        emit("deliverables/presented", { turn: turnOrdinal, callId: "harness-present", files: presentedFiles });
       }
       if (turnAnswer !== "") {
         // The live delta feed: this is what drives the streaming card and sets
@@ -303,6 +308,9 @@ export function recordingAdapter(id) {
       let text = "";
       for await (const chunk of chunks) text += chunk;
       sent.push({ kind: "stream", target, text });
+    },
+    async sendFile(target, data, options = {}) {
+      sent.push({ kind: "file", target, data, filename: options.filename });
     },
     async promptChoice() {
       return { choice: undefined, messageId: "harness-msg" };

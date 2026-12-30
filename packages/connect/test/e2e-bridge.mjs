@@ -227,6 +227,29 @@ function closeServer(server) {
   });
 }
 
+/**
+ * Windows releases a force-killed Electron process's handles asynchronously.
+ * rmSync's own retry window proved too short under a busy test runner, so wait
+ * explicitly and only fail the test if the directory is still locked after a
+ * generous deadline. Other errors (a real path/ACL mismatch) still fail fast.
+ */
+async function removeTree(dir, deadlineMs = 30_000) {
+  const started = Date.now();
+  const until = started + deadlineMs;
+  for (;;) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+      return;
+    } catch (error) {
+      const code = error?.code;
+      if (!["EBUSY", "EPERM", "EACCES", "ENOTEMPTY"].includes(code) || Date.now() >= until) {
+        throw new Error(`could not clean E2E temporary directory ${dir} after ${Date.now() - started}ms: ${error?.message ?? error}`, { cause: error });
+      }
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+  }
+}
+
 /** Build a throwaway `DSH_HOME` whose web profile loads this plugin. */
 function makeTempHome(connectDir, { telegramPort, llmPort, stateDir }) {
   const home = mkdtempSync(join(tmpdir(), "dsh-connect-e2e-home-"));
@@ -399,8 +422,12 @@ async function liveLeg() {
     }
     await closeServer(llm.server);
     await closeServer(telegram.server);
-    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
-    rmSync(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    // After taskkill, Windows may keep the just-exited host's profile handles
+    // briefly while the OS and antivirus release them. Wait explicitly for that
+    // asynchronous release instead of turning a successful round trip into a
+    // spurious EPERM failure.
+    await removeTree(home);
+    await removeTree(stateDir);
   }
 }
 

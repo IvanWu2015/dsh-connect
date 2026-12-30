@@ -76,6 +76,7 @@ test("installSettingsRpc mounts a prefix route on webServer", () => {
   assert.equal(routes.length, 1);
   assert.equal(routes[0].kind, "prefix");
   assert.equal(routes[0].path, SETTINGS_RPC_CHANNEL);
+  assert.equal(routes[0].auth, "required", "DSH 0.4 route admission must not rely on an unwritten default for settings writes");
   assert.equal(typeof routes[0].handler, "function");
   dispose();
   assert.equal(routes.length, 0);
@@ -225,4 +226,27 @@ test("the handler's abort signal is never wired into the flow", async () => {
   assert.equal(after.value.link.url, waiting.link.url, "and the same link must come back, unburnt");
   alive = false;
   assert.deepEqual(await handler("onboarding.cancel", {}, reload.signal), { ok: true, value: { phase: "cancelled", channel: "feishu" } }, "cancel still works from the new page");
+});
+
+test("doctor.run dispatches with no payload and returns the report", async () => {
+  const report = { checkedAt: 7, checks: [{ id: "channels", status: "pass", detail: "feishu" }] };
+  let calls = 0;
+  const service = {
+    get: async () => snapshot, save: async () => snapshot, status: async () => snapshot,
+    doctor: async () => { calls += 1; return report; },
+  };
+  const handler = createSettingsRpcHandler(service);
+  const res = await handler("doctor.run", {}, undefined);
+  assert.deepEqual(res, { ok: true, value: report });
+  assert.equal(calls, 1);
+  const bad = await handler("doctor.run", { extra: true }, undefined);
+  assert.equal(bad.ok, false);
+  assert.equal(bad.error.code, "bad-request");
+});
+
+test("doctor.run without a service probe reports unsupported", async () => {
+  const handler = createSettingsRpcHandler({ get: async () => snapshot, save: async () => snapshot, status: async () => snapshot });
+  const res = await handler("doctor.run", {}, undefined);
+  assert.equal(res.ok, false);
+  assert.equal(res.error.code, "unsupported");
 });

@@ -27,6 +27,7 @@ import { CHANNEL_SECRET_KEYS, type CredentialStore } from "./credential-store.js
 import { maskSecret } from "./secret-disclosure.js";
 import type { LiveConnectSection } from "./namespace.js";
 import type { ChannelConnectionStatus } from "./channel-status.js";
+import type { DoctorReport } from "../doctor.js";
 
 export interface SettingsServiceOptions {
   /** JSON file to persist non-secret settings when no namespace is live (omit = in-memory only). */
@@ -144,6 +145,8 @@ export interface SettingsServiceOptions {
    * config, ordinary editable rows.
    */
   sharedOverrideKeys?: () => string[];
+  /** Connection health probe (same report as `/doctor`). */
+  doctor?: () => Promise<DoctorReport> | DoctorReport;
 }
 
 function logError(msg: string) {
@@ -481,6 +484,9 @@ export function createSettingsService(options: SettingsServiceOptions = {}): Set
       const next = persist(config);
       return snapshot(next);
     },
+    ...(options.doctor === undefined
+      ? {}
+      : { doctor: async (): Promise<DoctorReport> => await options.doctor!() }),
     // The three onboarding endpoints exist only when this host has a registry.
     // A pane that calls them against one without gets `unsupported` from the
     // RPC layer's own `typeof` check — the same answer as any other optional

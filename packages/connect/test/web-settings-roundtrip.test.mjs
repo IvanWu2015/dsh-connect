@@ -83,6 +83,8 @@ const GENERAL_SAVE = {
   workspaces: ["packages", "docs"],
   allowUsers: ["ou_first", "ou_second"],
   allowChats: ["oc_first"],
+  teamMode: true,
+  groupSessionMode: "per-user",
   agentPreset: "dsh-connect",
   autoMirror: true,
   streamHeartbeatMs: 1200,
